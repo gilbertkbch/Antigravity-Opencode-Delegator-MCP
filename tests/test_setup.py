@@ -82,6 +82,7 @@ def test_plugin_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -
     original = installed_manifest.read_bytes()
     assert installed_manifest.is_file()
     assert (destination / "skills" / setup.PLUGIN_NAME / "SKILL.md").is_file()
+    assert (destination / "rules" / "AGENTS.md").is_file()
 
     result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)
     assert "already current" in result
