@@ -109,7 +109,11 @@ Because the server manages `opencode serve` as a child process, install and auth
 2. Verify installation: `opencode --version` (macOS/Linux) or `opencode.cmd --version` (Windows).
 3. Configure your provider API keys / auth if required.
 
-### 2. Run the Installer
+### 2. Initiate Git Repo in Your Working Directory
+
+The MCP expects the working directory to be a git repo to be working correctly. If it is not git repo, unexpected behavior may occur and skills may be rendered unusable.
+
+### 3. Run the Installer
 
 Requires Git and Python 3.11+ (or pass `--install-prerequisites` on Windows/macOS). Run from the repository root after Step 1:
 
