@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from typing import Sequence
 
@@ -137,6 +138,22 @@ def install_mcp_config(
     return f"Registered MCP server: {config_path}"
 
 
+def _rename_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    delays: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4),
+) -> None:
+    """Rename a path, retrying transient PermissionError locks (e.g. Windows watchers)."""
+    for delay in delays:
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    src.rename(dst)
+
+
 def _tree_files(root: Path) -> dict[str, bytes]:
     return {
         str(path.relative_to(root)): path.read_bytes()
@@ -187,11 +204,24 @@ def install_plugin(
         shutil.copytree(source, staging)
         if destination.exists():
             backup = _backup_path(destination)
-            destination.rename(backup)
-        staging.rename(destination)
+            try:
+                _rename_with_retry(destination, backup)
+            except PermissionError as exc:
+                raise SetupError(
+                    f"Could not back up existing plugin directory {destination} "
+                    f"(access denied; close any program using it and retry): {exc}"
+                ) from exc
+        try:
+            _rename_with_retry(staging, destination)
+        except PermissionError:
+            try:
+                shutil.copytree(staging, destination)
+            except Exception:
+                shutil.rmtree(destination, ignore_errors=True)
+                raise
     except Exception:
         if backup is not None and backup.exists() and not destination.exists():
-            backup.rename(destination)
+            _rename_with_retry(backup, destination)
         raise
     finally:
         shutil.rmtree(staging_parent, ignore_errors=True)

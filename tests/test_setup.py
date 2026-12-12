@@ -238,3 +238,67 @@ def test_incompatible_venv_requires_explicit_recreate(
         setup.prepare_venv(dev=False, recreate=False, dry_run=True)
     setup.prepare_venv(dev=False, recreate=True, dry_run=True)
     assert venv.exists(), "dry-run must not remove the existing environment"
+
+
+def test_plugin_install_retries_transient_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "plugins" / setup.PLUGIN_NAME
+    original_rename = Path.rename
+    attempts = 0
+
+    def flaky_rename(self: Path, target: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise PermissionError(5, "Access is denied")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(setup.time, "sleep", lambda _: None)
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+
+    result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)
+    assert "Installed companion plugin" in result
+    assert attempts == 3
+    assert (destination / "plugin.json").is_file()
+    assert not list(destination.parent.glob(".opencode-delegation-*"))
+
+
+def test_plugin_install_falls_back_to_copy_on_persistent_staging_rename_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "plugins" / setup.PLUGIN_NAME
+    original_rename = Path.rename
+
+    def blocked_staging_rename(self: Path, target: Path) -> Path:
+        if target == destination:
+            raise PermissionError(5, "Access is denied")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(setup.time, "sleep", lambda _: None)
+    monkeypatch.setattr(Path, "rename", blocked_staging_rename)
+
+    result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)
+    assert "Installed companion plugin" in result
+    assert (destination / "plugin.json").is_file()
+    assert (destination / "skills" / setup.PLUGIN_NAME / "SKILL.md").is_file()
+    assert not list(destination.parent.glob(".opencode-delegation-*"))
+
+
+def test_plugin_install_reports_backup_lock_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "plugins" / setup.PLUGIN_NAME
+    setup.install_plugin(setup.PLUGIN_SOURCE, destination)
+    (destination / "plugin.json").write_text("locally changed", encoding="utf-8")
+
+    def blocked_backup_rename(self: Path, target: Path) -> Path:
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(setup.time, "sleep", lambda _: None)
+    monkeypatch.setattr(Path, "rename", blocked_backup_rename)
+
+    with pytest.raises(setup.SetupError, match="Could not back up existing plugin directory"):
+        setup.install_plugin(setup.PLUGIN_SOURCE, destination, force=True)
+    assert (destination / "plugin.json").read_text(encoding="utf-8") == "locally changed"
+
