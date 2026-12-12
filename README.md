@@ -34,6 +34,19 @@ Setup in **token_usage_comparison** is used to test token usage. Antigravity was
 - **Latency trade-off:** Delegation added ~48s of end-to-end latency (`~1m 16s` vs. `~2m 04s`) from MCP dispatch and subagent reasoning, making it best suited for multi-file implementations, refactors, and iterative test-fix loops.
 - **Caveat:** same experiment is done on one-line changes, it shows ~10-20% token usage increase when forced to delegate, due to passing context and receiving results from the MCP Server.
 
+<details>
+<summary>OpenCode Worker Token Breakdown</summary>
+
+| Worker Metric (`opencode/deepseek-v4.1-flash-free`) | Value |
+|---|---:|
+| Input (uncached) | `17,024` |
+| Cache Read | `98,176` |
+| Output | `3,727` |
+| Reasoning | `4,630` |
+| **API Cost** | **`$0.000000`** |
+
+</details>
+
 ## Architecture Overview
 
 ```mermaid
@@ -109,7 +122,6 @@ The installer verifies Git and Python 3.11+, creates `.venv`, installs the packa
 
 Options:
 - `--dry-run`: preview planned changes without writing files.
-- `--dev`: install dev dependencies in addition to runtime dependencies.
 - `--target-repo /path/to/repo`: append recommended `.gitignore` entries to a Git repo (repeatable).
 - `--install-prerequisites`: install missing Git/Python via `winget` (Windows) or Homebrew (macOS).
 - `--recreate-venv`: replace an existing `.venv`.
@@ -132,11 +144,12 @@ Restart Antigravity after setup to load the MCP server and plugin.
 | `opencode_list_models` | List available OpenCode models and providers. |
 | `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`. |
 
-> **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory so validation, Scope Guard, verification, and the worker run in that workspace (triggers a daemon restart, or fails fast if `OPENCODE_AUTO_SERVE=false`). Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) auto-selects `high` reasoning if advertised.
+> **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory. Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) auto-selects `high` reasoning if advertised.
 
 ---
 
-## Configuration Reference
+<details>
+<summary>## Configuration Reference</summary>
 
 | Environment Variable | Default | Description |
 |---|---|---|
@@ -153,28 +166,15 @@ Restart Antigravity after setup to load the MCP server and plugin.
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
 | `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
 
+<details>
+
 ---
 
 <details>
-<summary>OpenCode Worker Token Breakdown & Session Audit IDs</summary>
-
-| Worker Metric (`opencode/deepseek-v4.1-flash-free`) | Value |
-|---|---:|
-| Input (uncached) | `17,024` |
-| Cache Read | `98,176` |
-| Output | `3,727` |
-| Reasoning | `4,630` |
-| **API Cost** | **`$0.000000`** |
-
-- **AGY Only:** `AGY sessionID: f422acfc-259b-4d66-9713-f53244803bbc` | `OpenCode sessionID: (none)`
-- **AGY + OpenCode:** `AGY sessionID: c69eb6f6-f8a0-4948-bc5c-c1e23882ec52` | `OpenCode sessionID: ses_d9ad2e91affeTIog4Wz0pzANqt` (`.agents/opencode/sessions/ses_d9ad2e91affeTIog4Wz0pzANqt.md`)
-
-</details>
-
----
-
-## Running Integrity Tests
+<summary>## Running Integrity Tests</summary>
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
+
+<details>
