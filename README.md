@@ -1,6 +1,6 @@
 # AGY-OpenCode Delegation MCP (`agy-opencode-delegation-mcp`)
 
-A Python stdio MCP server for Google Antigravity that delegates coding and codebase exploration to persistent OpenCode subagents with enforced git scope boundaries, live streaming token governance, independent verification, and automatic markdown archival.
+A Python stdio MCP server for Google Antigravity that delegates coding and codebase exploration to persistent OpenCode subagents with enforced git scope boundaries, live streaming token governance, independent verification, and automatic markdown archival. Best for saving AGY tokens in multi-file implementations, refactors, and iterative test-fix loops. For small changes, delegation is not recommended.
 
 DISCLAIMER: this project is coded with AI-assistance, with human reviewed code, test results and document output. This codebase is a by-product for my game development project.
 
@@ -45,145 +45,57 @@ flowchart TB
 ```
 
 - **Layer 1 — Runtime Substrate (`src/agy_opencode_mcp/daemon/`)**
-  - Spawns and monitors a persistent `opencode serve --port 0 --hostname 127.0.0.1` daemon with ephemeral OS-assigned port.
-  - Captures OpenCode's ephemeral local password in memory only (`Basic` auth) — never logged, persisted to disk, or mixed with Antigravity/Google OAuth credentials.
-  - Pooled `httpx.AsyncClient` with pre-dispatch health checks (`GET /api/info`), automatic startup with up to 3 attempts (exponential backoff), and native `session_id` passthrough backed by OpenCode's SQLite session store. With `OPENCODE_AUTO_SERVE=false`, the server never spawns implicitly: it reuses an already-running daemon for the same directory or fails fast with an actionable error.
+  - Spawns and monitors a persistent `opencode serve --port 0 --hostname 127.0.0.1` daemon on an ephemeral OS-assigned port.
+  - Keeps OpenCode's ephemeral `Basic` auth password in memory only.
+  - Uses a pooled `httpx.AsyncClient` with pre-dispatch health checks (`GET /api/info`), up to 3 startup retries (exponential backoff), and SQLite-backed `session_id` passthrough. With `OPENCODE_AUTO_SERVE=false`, it never spawns implicitly — only reusing a running daemon for the same directory or failing fast.
 - **Layer 2 — Delegation Contract (`src/agy_opencode_mcp/contract/`, `verify/`)**
-  - Typed work-order parameters (`objective`, `target_files`, `invariants`, `verification`, `session_id`, `directory`).
-  - Pre-dispatch boundary validation (non-empty scope, relative normalized paths, traversal/symlink containment, `.gitignore` checks, session/directory validation).
-  - Pre/post git-tree Scope Guard (`git status --porcelain=v1 -z -uall` + `git diff --name-only -z HEAD`).
-  - Independent server-side verification runner and isolated read-only `delegate_discover` tool.
+  - Enforces typed work orders (`objective`, `target_files`, `invariants`, `verification`, `session_id`, `directory`) and pre-dispatch boundary checks (non-empty scope, normalized relative paths, traversal/symlink containment, `.gitignore`, session/directory validation).
+  - Runs a pre/post git Scope Guard (`git status --porcelain=v1 -z -uall` + `git diff --name-only -z HEAD`), an independent server-side verification runner, and an isolated read-only `delegate_discover` tool.
 - **Layer 3 — Output Governance (`src/agy_opencode_mcp/stream/`, `session/`)**
-  - Real-time streaming `TokenGuard` over OpenCode's `/api/event` SSE stream: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is provided, redacts secrets, and enforces a hard `max_output_chars` cap (default `5000`).
-  - Returns structured JSON: `{status, session_id, files_changed, scope_violations, verification_results, token_usage, summary, artifact_path}`.
-  - Automatically archives full transcripts, tool calls, cost, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
+  - Streams `/api/event` SSE through `TokenGuard`: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is set, redacts secrets, and enforces `max_output_chars` (default `5000`).
+  - Returns structured JSON (`{status, session_id, files_changed, scope_violations, verification_results, token_usage, summary, artifact_path}`) and archives full transcripts, tool calls, cost, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
 
 ---
 
-## Prerequisites & Required Setup
-
-Complete the following steps before registering and using the server in Antigravity:
+## Prerequisites & Setup
 
 ### 1. Install and Authenticate OpenCode CLI
 
-The MCP server manages `opencode serve` as a child process, so `opencode` must be installed and configured with at least one model provider:
+Because the server manages `opencode serve` as a child process, install and authenticate OpenCode first:
 
 1. Install OpenCode CLI (e.g. `npm install -g @opencode/cli` or via your package manager).
-2. Verify it runs:
-   - **macOS / Linux:** `opencode --version`
-   - **Windows:** `opencode.cmd --version`
-3. Configure your OpenCode provider API keys / auth if necessary.
+2. Verify installation: `opencode --version` (macOS/Linux) or `opencode.cmd --version` (Windows).
+3. Configure your provider API keys / auth if required.
 
-### Quick Setup (Automates Steps 2–6)
+### 2. Run the Installer
 
-Run the installer from the repository root after completing the OpenCode setup above.
+Requires Git and Python 3.11+ (or pass `--install-prerequisites` on Windows/macOS). Run from the repository root after Step 1:
 
-**Windows (PowerShell):**
 ```powershell
+# Windows (PowerShell)
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-**macOS:**
 ```bash
-chmod +x setup.sh
-./setup.sh
-```
-
-The installer checks Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server, and installs the companion plugin. It preserves other MCP server entries and skips configuration or plugin writes when they are already current. Existing conflicting entries require `--force`, which creates a backup before replacement.
-
-Useful options:
-
-- `--dry-run`: print the planned operations without changing setup files.
-- `--dev`: install development dependencies instead of only runtime dependencies.
-- `--target-repo /path/to/repo`: add the step 6 `.gitignore` entries to an explicitly selected Git repository; repeat the option for multiple repositories.
-- `--install-prerequisites`: allow missing Git/Python to be installed with `winget` on Windows or Homebrew on macOS.
-- `--recreate-venv`: explicitly replace an incompatible or unwanted repository `.venv`.
-
-For example:
-```bash
-./setup.sh --dev --target-repo /path/to/target-repo
-```
-
-The installer does not authenticate OpenCode or restart Antigravity. Restart Antigravity after setup so it loads the new MCP registration and plugin. To perform the operations yourself, follow the manual steps below.
-
-### 2. Install Git and Python >= 3.11
-
-- **`git`** must be installed and available on `PATH`. Target workspaces passed to `delegate_build` / `delegate_discover` must be git repositories.
-- **Python 3.11+** is required.
-
-### 3. Install the Python Package
-
-```powershell
-# From the repository root
-python -m venv .venv
-
-# Windows
-.\.venv\Scripts\pip.exe install -e ".[dev]"
-
 # macOS / Linux
-.venv/bin/pip install -e ".[dev]"
+chmod +x setup.sh && ./setup.sh
 ```
 
-This installs the `agy-opencode-mcp` console entrypoint inside `.venv`.
+The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/antigravity/mcp_config.json`, and installs the [companion plugin/skill](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md) to `~/.gemini/config/plugins/opencode-delegation/`. It preserves unrelated MCP entries, skips up-to-date files, and requires `--force` (with automatic backup) to overwrite conflicting entries.
 
-### 4. Register the MCP Server in Antigravity
+Options:
+- `--dry-run`: preview planned changes without writing files.
+- `--dev`: install dev dependencies in addition to runtime dependencies.
+- `--target-repo /path/to/repo`: append recommended `.gitignore` entries to a Git repo (repeatable).
+- `--install-prerequisites`: install missing Git/Python via `winget` (Windows) or Homebrew (macOS).
+- `--recreate-venv`: replace an existing `.venv`.
+- `--force`: overwrite conflicting MCP config or plugin files (creates a backup).
 
-#### Install as a global MCP connection (Recommended)
-Add an entry to your Antigravity MCP configuration file (`~/.gemini/antigravity/mcp_config.json`, or on Windows `%USERPROFILE%\.gemini\antigravity\mcp_config.json`):
+Example: `./setup.sh --dev --target-repo /path/to/target-repo`
 
-**Windows example:**
-```json
-{
-  "mcpServers": {
-    "agy-opencode-delegation": {
-      "command": "\\path\\to\\AGY-Opencode-Delegator-MCP\\.venv\\Scripts\\agy-opencode-mcp.exe",
-      "args": [],
-      "env": {
-        "OPENCODE_PORT": "0",
-        "OPENCODE_AUTO_SERVE": "true",
-        "DELEGATION_MAX_OUTPUT_CHARS": "5000",
-        "DELEGATION_WALL_CLOCK_S": "900"
-      }
-    }
-  }
-}
-```
+> **Target repository `.gitignore`:** If you didn't pass `--target-repo` (or add a new target repo later), add `.opencode-serve.pid`, `.agents/opencode/`, and `.agents/discovery/` to that repo's `.gitignore` so session archives and daemon lockfiles aren't tracked.
 
-**macOS / Linux example:**
-```json
-{
-  "mcpServers": {
-    "agy-opencode-delegation": {
-      "command": "/path/to/AGY-Opencode-TokenSaver-MCP/.venv/bin/agy-opencode-mcp",
-      "args": [],
-      "env": {
-        "OPENCODE_PORT": "0",
-        "OPENCODE_AUTO_SERVE": "true"
-      }
-    }
-  }
-}
-```
-
-### 5. Install the Companion Plugin or Skill
-
-The server enforces scope and token caps mechanically, while the companion skill ([plugins/opencode-delegation/skills/opencode-delegation/SKILL.md](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md)) teaches the host agent *when* to delegate, *how* to write minimal `target_files`, *how* to ask before falling back from the free default model, and *when* to halt on errors.
-
-#### Install as an Antigravity Plugin
-
-Copy [plugins/opencode-delegation/](plugins/opencode-delegation/) (`plugin.json` + bundled skill) into the locations below:
-
-- **Global:** To `~/.gemini/config/plugins/opencode-delegation/` (Windows: `%USERPROFILE%\.gemini\config\plugins\opencode-delegation\`)
-
-### 6. Recommended `.gitignore` Entries in Target Repositories
-
-If you do not want session audit logs or daemon PID lockfiles committed to target repositories, add these lines to the target project's `.gitignore`:
-
-```gitignore
-.opencode-serve.pid
-.agents/opencode/
-.agents/discovery/
-```
+Restart Antigravity after setup to load the MCP server and plugin.
 
 ---
 
@@ -191,12 +103,12 @@ If you do not want session audit logs or daemon PID lockfiles committed to targe
 
 | Tool | Purpose |
 |---|---|
-| `delegate_build` | Execute a scoped mutating work order (`objective`, `target_files`, `verification`, optional `session_id` to continue). |
+| `delegate_build` | Execute a scoped mutating work order (`objective`, `target_files`, `verification`, optional `session_id`). |
 | `delegate_discover` | Run isolated, read-only codebase exploration (enforces zero working-tree mutations). |
 | `opencode_list_models` | List available OpenCode models and providers. |
 | `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`. |
 
-> **Targeting and model selection:** Pass `directory` (absolute git repo root) whenever the target repository differs from the MCP server's working directory so validation, the Scope Guard, verification, and the worker session all run in that workspace (the daemon restarts on a directory change, or fails fast when `OPENCODE_AUTO_SERVE=false`). Omit `model` to use the default `opencode/deepseek-v4.1-flash-free`; when `model.variant` is omitted or `default`, the server automatically selects the model's `high` reasoning variant if advertised, otherwise the model default.
+> **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory so validation, Scope Guard, verification, and the worker run in that workspace (triggers a daemon restart, or fails fast if `OPENCODE_AUTO_SERVE=false`). Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) auto-selects `high` reasoning if advertised.
 
 ---
 
@@ -205,21 +117,70 @@ If you do not want session audit logs or daemon PID lockfiles committed to targe
 | Environment Variable | Default | Description |
 |---|---|---|
 | `OPENCODE_BIN` | auto-detected | Explicit path to the `opencode` executable (`.exe`/`.cmd`/binary). |
-| `OPENCODE_PORT` | `0` | Daemon port (`0` = OS-assigned ephemeral port, recommended). |
+| `OPENCODE_PORT` | `0` | Daemon port (`0` = ephemeral OS-assigned port, recommended). |
 | `OPENCODE_HOSTNAME` | `127.0.0.1` | Bind address for `opencode serve`. |
-| `OPENCODE_AUTO_SERVE` | `true` | Auto-spawn the daemon (up to 3 startup attempts with backoff). When `false`, never spawn implicitly: reuse only an already-running daemon for the same directory or fail fast; start explicitly via `opencode_server_control` `restart`. |
+| `OPENCODE_AUTO_SERVE` | `true` | Auto-spawn daemon (up to 3 attempts with backoff). When `false`, reuse an existing daemon for the same directory or fail fast; start manually via `opencode_server_control` `restart`. |
 | `OPENCODE_DEFAULT_PROVIDER` | `opencode` | Default provider ID when `model` is omitted. |
-| `OPENCODE_DEFAULT_MODEL` | `deepseek-v4.1-flash-free` | Default model ID when `model` is omitted (`opencode/deepseek-v4.1-flash-free`). On rate limit or model error, the agent calls `opencode_list_models` and asks whether to switch to the paid DeepSeek Flash or another OpenCode model. |
+| `OPENCODE_DEFAULT_MODEL` | `deepseek-v4.1-flash-free` | Default model ID (`opencode/deepseek-v4.1-flash-free`). On rate limit or model error, the agent calls `opencode_list_models` and asks before switching to a paid or alternative model. |
 | `DELEGATION_MAX_OUTPUT_CHARS` | `5000` | Default Token Guard character cap for `summary`. |
 | `DELEGATION_MAX_OUTPUT_CHARS_CEILING` | `20000` | Maximum allowed per-request `max_output_chars`. |
-| `DELEGATION_WALL_CLOCK_S` | `900` | Default turn abort timeout in seconds. |
+| `DELEGATION_WALL_CLOCK_S` | `900` | Default turn abort timeout (seconds). |
 | `DELEGATION_WALL_CLOCK_S_CEILING` | `7200` | Maximum allowed per-request `wall_clock_s`. |
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
-| `DELEGATION_PID_DIR` | working dir | Directory for `.opencode-serve.pid` orphan-cleanup lockfile. |
+| `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
 
 ---
 
-## Running Tests
+## Benchmark Results: AGY Only vs. AGY + OpenCode Delegation
+
+Setup in **token_usage_comparison** is used to test token usage. Antigravity was run against the same prompt and stub codebase in the **token_usage_comparison** folder in two isolated setups:
+1. **AGY Only:** `opencode-delegation` skill disabled; Antigravity authored all code directly.
+2. **AGY + OpenCode:** `opencode-delegation` skill and MCP enabled; Antigravity delegated all code authoring via `delegate_build` and verified the output.
+
+- **Task (`jlq` CLI package):** Implement `jlq/resolve.py`, `jlq/expr.py`, and `jlq/cli.py` (nested field/index resolution, `or`/`and` filter parser with strict JSON type semantics, JSONL streaming CLI with `--filter`, `--project`, `--format json|lines`, and exit-code `2` error handling) without modifying `test_jlq.py` or `jlq/__main__.py`.
+- **Verification:** `python test_jlq.py` (21 end-to-end CLI tests).
+- **Models:** Host `Gemini 4 Hydrogen (Medium)` | Worker `opencode/deepseek-v4.1-flash-free` (`$0.00`).
+
+### Antigravity Host Token Usage
+
+| Metric | AGY Only | AGY + OpenCode | Delta |
+|---|---:|---:|---:|
+| **Verification (`test_jlq.py`)** | `21 / 21` passed | `21 / 21` passed | Parity |
+| **AGY LLM Turns** | `10` | `6` | **`-40.0%`** (`-4`) |
+| **AGY Input (uncached)** | `44,347` | `33,309` | **`-24.9%`** (`-11,038`) |
+| **AGY Cache Read** | `226,720` | `100,997` | **`-55.5%`** (`-125,723`) |
+| **AGY Output** | `11,086` | `3,456` | **`-68.8%`** (`-7,630`) |
+| **AGY Total (excl. cache read)** | **`55,433`** | **`36,765`** | **`-33.7%`** (`-18,668`) |
+| **AGY Total (incl. cache read)** | **`282,153`** | **`137,762`** | **`-51.2%`** (`-144,391`) |
+| **OpenCode Worker Cost** | `N/A` | **`$0.00`** | Free tier |
+| **Wall-Clock Duration** | `~1m 16s` | `~2m 04s` | `+48s` |
+
+### Observations
+
+- **Host token savings at $0 worker cost:** Delegation cut AGY output tokens by **68.8%**, uncached total by **33.7%**, and total tokens including cache reads by **51.2%** while incurring **$0.00** on the OpenCode worker using Deepseek V4.1 Flasf Free (other models may incur cost).
+- **Scope Guard in action:** Running `python test_jlq.py` inside the worker created untracked bytecode (`jlq/__pycache__/expr.cpython-314.pyc`, `jlq/__pycache__/resolve.cpython-314.pyc`), which the post-run git Scope Guard caught as `scope_violation`, leaving the working tree intact and archiving the audit log. Adding `__pycache__/` to the target repo's `.gitignore` avoids false positives from Python bytecode.
+- **Latency trade-off:** Delegation added ~48s of end-to-end latency (`~1m 16s` vs. `~2m 04s`) from MCP dispatch and subagent reasoning, making it best suited for multi-file implementations, refactors, and iterative test-fix loops.
+- **Caveat:** same experiment is done on one-line changes, it shows ~10-20% token usage increase when forced to delegate, due to passing context and receiving results from the MCP Server.
+
+<details>
+<summary>OpenCode Worker Token Breakdown & Session Audit IDs</summary>
+
+| Worker Metric (`opencode/deepseek-v4.1-flash-free`) | Value |
+|---|---:|
+| Input (uncached) | `17,024` |
+| Cache Read | `98,176` |
+| Output | `3,727` |
+| Reasoning | `4,630` |
+| **API Cost** | **`$0.000000`** |
+
+- **AGY Only:** `AGY sessionID: f422acfc-259b-4d66-9713-f53244803bbc` | `OpenCode sessionID: (none)`
+- **AGY + OpenCode:** `AGY sessionID: c69eb6f6-f8a0-4948-bc5c-c1e23882ec52` | `OpenCode sessionID: ses_d9ad2e91affeTIog4Wz0pzANqt` (`.agents/opencode/sessions/ses_d9ad2e91affeTIog4Wz0pzANqt.md`)
+
+</details>
+
+---
+
+## Running Integrity Tests
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
