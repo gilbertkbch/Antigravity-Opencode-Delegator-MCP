@@ -49,6 +49,9 @@ Setup in **token_usage_comparison** is used to test token usage. Antigravity was
 
 ## Architecture Overview
 
+<details>
+<summary>Architectural Diagram and Breakdown Details</summary>
+
 ```mermaid
 flowchart TB
     subgraph HOST["Antigravity Host"]
@@ -92,6 +95,8 @@ flowchart TB
   - Streams `/api/event` SSE through `TokenGuard`: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is set, redacts secrets, and enforces `max_output_chars` (default `5000`).
   - Returns structured JSON (`{status, session_id, files_changed, scope_violations, verification_results, token_usage, summary, artifact_path}`) and archives full transcripts, tool calls, cost, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
 
+</details>
+
 ---
 
 ## Prerequisites & Setup
@@ -118,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 chmod +x setup.sh && ./setup.sh
 ```
 
-The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/antigravity/mcp_config.json`, and installs the [companion plugin/skill](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md) to `~/.gemini/config/plugins/opencode-delegation/`. It preserves unrelated MCP entries, skips up-to-date files, and requires `--force` (with automatic backup) to overwrite conflicting entries.
+The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/antigravity/mcp_config.json`, and installs the [companion plugin/skill](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md) to `~/.gemini/config/plugins/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries.
 
 Options:
 - `--dry-run`: preview planned changes without writing files.
@@ -131,7 +136,7 @@ Example: `./setup.sh --dev --target-repo /path/to/target-repo`
 
 > **Target repository `.gitignore`:** If you didn't pass `--target-repo` (or add a new target repo later), add `.opencode-serve.pid`, `.agents/opencode/`, and `.agents/discovery/` to that repo's `.gitignore` so session archives and daemon lockfiles aren't tracked.
 
-Restart Antigravity after setup to load the MCP server and plugin.
+**Restart Antigravity after setup to load the MCP server and plugin.**
 
 ---
 
@@ -144,12 +149,12 @@ Restart Antigravity after setup to load the MCP server and plugin.
 | `opencode_list_models` | List available OpenCode models and providers. |
 | `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`. |
 
-> **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory. Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) auto-selects `high` reasoning if advertised.
+> **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory. Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) defaults to `high` reasoning if advertised.
 
 ---
 
-<details>
-<summary>## Configuration Reference</summary>
+## Configuration Reference
+
 
 | Environment Variable | Default | Description |
 |---|---|---|
@@ -166,15 +171,11 @@ Restart Antigravity after setup to load the MCP server and plugin.
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
 | `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
 
-<details>
-
 ---
 
-<details>
-<summary>## Running Integrity Tests</summary>
+## Running Integrity Tests
+
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v
 ```
-
-<details>
