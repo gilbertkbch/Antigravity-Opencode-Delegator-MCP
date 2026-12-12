@@ -1,9 +1,10 @@
 <div align="center">
 
-<h1>🌉 AGY-OpenCode Delegation MCP</h1>
+<h1>AGY-OpenCode Delegation MCP</h1>
 <h2>AGY command: /opencode-delegate</h2>
 
-<h3><em>Cut Antigravity Tokens Usage by Deletegting to Opencode Executor &amp; Executor Scope + Token Governance</em></h3>
+<h3><em>Cut Antigravity Tokens Usage by Deletegting to Opencode Executor</em></h3>
+<h3><em>Added Executor Scope &amp; Token Governance</em></h3>
 
 <p>
   <img src="https://img.shields.io/badge/HOST-GOOGLE%20ANTIGRAVITY-8E24AA?style=for-the-badge&logo=googlegemini&logoColor=white" alt="Host: Google Antigravity" />
@@ -22,6 +23,8 @@
 | :---: | :---: | :---: |
 | Enforces strict git `target_files` boundaries, read-only discovery, and automated test verification before returning | Defaults to `opencode/deepseek-v4.1-flash-free` [`$0.00` cost], cutting total AGY tokens usage | `opencode serve` on an ephemeral port with in-memory auth, streams via `TokenGuard`, and archives to `.agents/opencode` |
 
+> **Note:** Not yet extensively tested on macOS/Linux, help in testing is appreciated.
+
 ---
 
 ## Benchmark Results: AGY Only vs. AGY + OpenCode Delegation
@@ -32,20 +35,20 @@ Setup in **token_usage_comparison** is used to test token usage. Antigravity was
 
 - **Task (`jlq` CLI package):** Implement `jlq/resolve.py`, `jlq/expr.py`, and `jlq/cli.py` (nested field/index resolution, `or`/`and` filter parser with strict JSON type semantics, JSONL streaming CLI with `--filter`, `--project`, `--format json|lines`, and exit-code `2` error handling) without modifying `test_jlq.py` or `jlq/__main__.py`.
 - **Verification:** `python test_jlq.py` (21 end-to-end CLI tests).
-- **Models:** Host `Gemini 4 Hydrogen (Medium)` | Worker `opencode/deepseek-v4.1-flash-free` (`$0.00`).
+- **Models:** Host `Gemini 4 Hydrogen (Medium)` | Executor `opencode/deepseek-v4.1-flash-free`.
 
 ### Antigravity Host Token Usage
 
-| Metric | AGY Only | AGY + OpenCode | Delta |
+| Metric | AGY Only | AGY + OpenCode | Savings |
 |---|---:|---:|---:|
-| **Verification (`test_jlq.py`)** | `21 / 21` passed | `21 / 21` passed | Parity |
+| **Verification (`test_jlq.py`)** | `21 / 21` passed | `21 / 21` passed | - |
 | **AGY LLM Turns** | `10` | `6` | **`-40.0%`** (`-4`) |
 | **AGY Input (uncached)** | `44,347` | `33,309` | **`-24.9%`** (`-11,038`) |
 | **AGY Cache Read** | `226,720` | `100,997` | **`-55.5%`** (`-125,723`) |
 | **AGY Output** | `11,086` | `3,456` | **`-68.8%`** (`-7,630`) |
-| **AGY Total (excl. cache read)** | **`55,433`** | **`36,765`** | **`-33.7%`** (`-18,668`) |
-| **AGY Total (incl. cache read)** | **`282,153`** | **`137,762`** | **`-51.2%`** (`-144,391`) |
-| **OpenCode Worker Cost** | `N/A` | **`$0.00`** | Free tier |
+| **AGY Total (excl. cache read)** | `55,433` | `36,765` | **`-33.7%`** (`-18,668`) |
+| **AGY Total (incl. cache read)** | `282,153` | `137,762` | **`-51.2%`** (`-144,391`) |
+| **OpenCode Worker Cost** | `N/A` | **`$0.00`** | **Free** |
 | **Wall-Clock Duration** | `~1m 16s` | `~2m 04s` | `+48s` |
 
 - **Host token savings at $0 worker cost:** Delegation cut AGY output tokens by 68.8%, uncached total by 33.7%, and total tokens including cache reads by 51.2% while incurring $0.00 on the OpenCode worker using Deepseek V4.1 Flash Free (other models may incur cost).
