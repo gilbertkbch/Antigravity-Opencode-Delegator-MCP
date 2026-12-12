@@ -524,3 +524,111 @@ async def test_list_models_uses_model_id_fallback(tmp_path: Path) -> None:
 def test_server_instructions_mention_automatic_high_variant() -> None:
     assert "`high`" in SERVER_INSTRUCTIONS
     assert "variant" in SERVER_INSTRUCTIONS
+
+
+@pytest.mark.asyncio
+async def test_quiet_sse_emits_heartbeat_and_respects_fallback_poll_interval(tmp_path: Path) -> None:
+    import asyncio
+
+    _init_repo(tmp_path)
+    svc, backend = _wire_service(tmp_path)
+    backend.mode = "noop"
+    svc.heartbeat_interval_s = 0.05
+    svc.fallback_poll_interval_s = 0.5
+
+    message_get_count = 0
+    orig_get_messages = svc.client.get_messages
+
+    async def counted_get_messages(session_id: str, directory: Path | None = None) -> list[dict[str, Any]]:
+        nonlocal message_get_count
+        message_get_count += 1
+        return await orig_get_messages(session_id, directory=directory)
+
+    svc.client.get_messages = counted_get_messages  # type: ignore[method-assign]
+
+    async def quiet_stream(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        await asyncio.sleep(0.18)
+        yield {"type": "session.idle", "data": {"sessionID": "ses_12345678"}}
+
+    svc.client.stream_events = quiet_stream  # type: ignore[method-assign]
+
+    progress_events: list[tuple[float, str]] = []
+
+    async def on_prog(step: float, msg: str) -> None:
+        progress_events.append((step, msg))
+
+    res, err = await svc.delegate_discover(
+        objective="Inspect app.py while SSE stays quiet briefly.",
+        read_only=["app.py"],
+        directory=str(tmp_path),
+        on_progress=on_prog,
+    )
+    assert not err
+    assert res.status == "completed"
+    assert any("[heartbeat]" in msg for _, msg in progress_events)
+    # Only the post-turn _fetch_session_records call should hit /message while SSE is healthy (<0.5s).
+    assert message_get_count == 1
+    await svc.client.close()
+
+
+@pytest.mark.asyncio
+async def test_fallback_poll_detects_session_error_and_dead_daemon(tmp_path: Path) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+
+    _init_repo(tmp_path)
+    svc, backend = _wire_service(tmp_path)
+    backend.mode = "noop"
+    svc.broken_sse_poll_interval_s = 0.02
+    svc.fallback_poll_interval_s = 0.02
+
+    # 1. Broken SSE + session metadata reporting out-of-tokens error stops immediately with fallback hint.
+    async def broken_stream(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        raise RuntimeError("SSE unsupported")
+        yield {}  # pragma: no cover
+
+    svc.client.stream_events = broken_stream  # type: ignore[method-assign]
+
+    orig_get_session = svc.client.get_session
+
+    async def errored_get_session(session_id: str, directory: Path | None = None) -> dict[str, Any]:
+        meta = await orig_get_session(session_id, directory=directory)
+        meta["status"] = {"type": "error", "message": "Out of tokens for deepseek-v4.1-flash-free"}
+        return meta
+
+    svc.client.get_session = errored_get_session  # type: ignore[method-assign]
+
+    res_err, is_err = await svc.delegate_discover(
+        objective="Discover module layout when session errors out of tokens.",
+        read_only=["app.py"],
+        directory=str(tmp_path),
+    )
+    assert is_err
+    assert res_err.status == "failed"
+    assert "Out of tokens" in res_err.summary
+    assert "Model fallback required" in res_err.summary
+
+    # 2. Quiet SSE + exited daemon process is detected on fallback poll.
+    svc2, backend2 = _wire_service(tmp_path)
+    backend2.mode = "noop"
+    svc2.fallback_poll_interval_s = 0.03
+    dead_proc = MagicMock()
+    dead_proc.poll.return_value = 1
+    svc2.daemon._process = dead_proc
+
+    async def hanging_stream(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        await asyncio.sleep(5.0)
+
+    svc2.client.stream_events = hanging_stream  # type: ignore[method-assign]
+    res_dead, is_dead_err = await svc2.delegate_discover(
+        objective="Discover module layout when daemon exits mid-turn.",
+        read_only=["app.py"],
+        directory=str(tmp_path),
+    )
+    assert is_dead_err
+    assert res_dead.status == "failed"
+    assert "exited unexpectedly" in res_dead.summary
+    await svc.client.close()
+    await svc2.client.close()

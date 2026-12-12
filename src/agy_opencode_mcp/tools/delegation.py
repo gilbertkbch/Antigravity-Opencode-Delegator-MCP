@@ -47,12 +47,42 @@ _RATE_LIMIT_OR_MODEL_HINTS = (
     "rate_limit",
     "ratelimit",
     "too many requests",
+    "out of tokens",
+    "token limit",
+    "insufficient",
+    "credits",
+    "billing",
     "quota",
     "capacity",
     "overloaded",
     "model",
     "provider",
 )
+
+
+def _extract_error_text(payload: dict[str, Any]) -> str | None:
+    """Extract an error string from an OpenCode session or message payload, if present."""
+    err = payload.get("error")
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    if isinstance(err, dict):
+        data = err.get("data") if isinstance(err.get("data"), dict) else {}
+        msg = data.get("message") or err.get("message") or err.get("name")
+        if msg:
+            return str(msg).strip()
+        return str(err)
+
+    status = payload.get("status")
+    if status == "error":
+        return str(payload.get("message") or "OpenCode session reported error status")
+    if isinstance(status, dict) and status.get("type") == "error":
+        msg = status.get("message") or status.get("error")
+        return str(msg).strip() if msg else "OpenCode session reported error status"
+
+    if payload.get("type") == "error":
+        msg = payload.get("message") or payload.get("text")
+        return str(msg).strip() if msg else "OpenCode session error"
+    return None
 
 
 def _format_model_fallback_hint(error_text: str, model: ModelSpec) -> str:
@@ -147,6 +177,10 @@ class _TurnOutcome:
 class DelegationService:
     """Coordinates daemon lifecycle, contract validation, streaming guard, verification, and archival."""
 
+    DEFAULT_HEARTBEAT_INTERVAL_S = 30.0
+    DEFAULT_FALLBACK_POLL_INTERVAL_S = 30.0
+    DEFAULT_BROKEN_SSE_POLL_INTERVAL_S = 1.0
+
     def __init__(
         self,
         config: ServerConfig,
@@ -158,6 +192,9 @@ class DelegationService:
         self.daemon = daemon
         self.client = client
         self.locks = locks or SessionLockManager()
+        self.heartbeat_interval_s = self.DEFAULT_HEARTBEAT_INTERVAL_S
+        self.fallback_poll_interval_s = self.DEFAULT_FALLBACK_POLL_INTERVAL_S
+        self.broken_sse_poll_interval_s = self.DEFAULT_BROKEN_SSE_POLL_INTERVAL_S
 
     async def delegate_build(
         self,
@@ -604,9 +641,10 @@ class DelegationService:
         guard: TokenGuard,
         on_progress: ProgressCallback | None,
     ) -> tuple[bool, int]:
-        """Connect SSE, send prompt, filter stream live, and wait with poll fallback."""
+        """Connect SSE, send prompt, emit quiet heartbeats, and wait with error-aware poll fallback."""
         connected_evt = asyncio.Event()
         stream_done = asyncio.Event()
+        sse_ended_evt = asyncio.Event()
 
         async def _consume_sse() -> None:
             try:
@@ -624,8 +662,11 @@ class DelegationService:
             except Exception:
                 # Poll fallback below handles completion if SSE closes or is unsupported.
                 connected_evt.set()
+            finally:
+                sse_ended_evt.set()
 
         sse_task = asyncio.create_task(_consume_sse())
+        prompt_task: asyncio.Task[dict[str, Any]] | None = None
         try:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(connected_evt.wait(), timeout=1.0)
@@ -639,31 +680,92 @@ class DelegationService:
                     variant=effective_variant,
                     directory=repo_root,
                 )
-            prompt_resp = await self.client.send_prompt(
-                session_id,
-                prompt_text,
-                provider=model.provider,
-                model_id=model.id,
-                variant=effective_variant,
-                directory=repo_root,
-            )
-            since_ts = int((prompt_resp.get("time") or {}).get("created") or int(time.time() * 1000))
 
-            deadline = time.monotonic() + wall_clock_s
-            while not stream_done.is_set() and not guard.is_idle:
-                remaining = deadline - time.monotonic()
+            turn_started_at = time.monotonic()
+            since_ts = int(time.time() * 1000)
+            prompt_task = asyncio.create_task(
+                self.client.send_prompt(
+                    session_id,
+                    prompt_text,
+                    provider=model.provider,
+                    model_id=model.id,
+                    variant=effective_variant,
+                    directory=repo_root,
+                    timeout=float(wall_clock_s),
+                )
+            )
+            prompt_checked = False
+            last_heartbeat_at = turn_started_at
+            last_poll_at = turn_started_at
+            deadline = turn_started_at + wall_clock_s
+
+            while True:
+                if prompt_task.done() and not prompt_checked:
+                    prompt_checked = True
+                    prompt_resp = prompt_task.result()
+                    since_ts = int((prompt_resp.get("time") or {}).get("created") or since_ts)
+
+                if stream_done.is_set() or guard.is_idle:
+                    break
+
+                now = time.monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
                     with contextlib.suppress(Exception):
                         await self.client.abort_session(session_id, directory=repo_root)
                     return True, since_ts
 
-                wait_slice = min(1.0, remaining)
-                try:
-                    await asyncio.wait_for(stream_done.wait(), timeout=wait_slice)
-                    break
-                except TimeoutError:
-                    if await self._poll_session_idle(session_id, since_ts, repo_root):
+                if on_progress is not None:
+                    last_activity = max(guard.last_event_at, last_heartbeat_at)
+                    if (now - last_activity) >= self.heartbeat_interval_s:
+                        await guard.emit_heartbeat(int(now - turn_started_at), on_progress)
+                        last_heartbeat_at = time.monotonic()
+
+                poll_interval = (
+                    self.broken_sse_poll_interval_s
+                    if sse_ended_evt.is_set()
+                    else self.fallback_poll_interval_s
+                )
+                if (now - last_poll_at) >= poll_interval:
+                    last_poll_at = now
+                    if await self._poll_session_state(session_id, since_ts, repo_root, guard):
                         break
+
+                next_poll_in = max(0.01, poll_interval - (time.monotonic() - last_poll_at))
+                wait_slice = min(remaining, next_poll_in)
+                if on_progress is not None:
+                    last_activity = max(guard.last_event_at, last_heartbeat_at)
+                    next_hb_in = max(0.01, self.heartbeat_interval_s - (time.monotonic() - last_activity))
+                    wait_slice = min(wait_slice, next_hb_in)
+
+                waiters: list[asyncio.Task[Any]] = [asyncio.create_task(stream_done.wait())]
+                if not prompt_checked:
+                    waiters.append(prompt_task)
+                if not sse_ended_evt.is_set():
+                    waiters.append(asyncio.create_task(sse_ended_evt.wait()))
+
+                done, pending = await asyncio.wait(
+                    waiters,
+                    timeout=wait_slice,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    if task is not prompt_task:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                for task in done:
+                    if task is not prompt_task:
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+
+            if not prompt_checked:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(prompt_task), timeout=0.1)
+                if prompt_task.done():
+                    prompt_checked = True
+                    prompt_resp = prompt_task.result()
+                    since_ts = int((prompt_resp.get("time") or {}).get("created") or since_ts)
 
             return False, since_ts
         except asyncio.CancelledError:
@@ -671,22 +773,60 @@ class DelegationService:
                 await asyncio.shield(self.client.abort_session(session_id, directory=repo_root))
             raise
         finally:
+            if prompt_task is not None and not prompt_task.done():
+                prompt_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await prompt_task
             sse_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await sse_task
 
-    async def _poll_session_idle(self, session_id: str, since_ts: int, repo_root: Path) -> bool:
+    async def _poll_session_state(
+        self,
+        session_id: str,
+        since_ts: int,
+        repo_root: Path,
+        guard: TokenGuard,
+    ) -> bool:
+        """Check daemon liveness, session error metadata, and turn messages as an SSE fallback."""
+        if self.daemon._process is not None and not self.daemon._is_process_alive():
+            guard.record_error("OpenCode daemon exited unexpectedly while turn was running.")
+            return True
+
+        try:
+            session_meta = await self.client.get_session(session_id, directory=repo_root)
+        except OpenCodeHTTPError as exc:
+            if exc.status_code >= 500:
+                guard.record_error(f"OpenCode daemon session check failed ({exc.status_code}): {exc.message}")
+                return True
+            session_meta = {}
+
+        if session_meta:
+            sess_err = _extract_error_text(session_meta)
+            if sess_err:
+                guard.record_error(sess_err)
+                return True
+
         try:
             messages = await self.client.get_messages(session_id, directory=repo_root)
-        except OpenCodeHTTPError:
+        except OpenCodeHTTPError as exc:
+            if exc.status_code >= 500:
+                guard.record_error(f"OpenCode message poll failed ({exc.status_code}): {exc.message}")
+                return True
             return False
+
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
-            if msg.get("type") == "idle":
-                created = (msg.get("time") or {}).get("created", 0)
-                if created >= since_ts:
-                    return True
+            created = (msg.get("time") or {}).get("created", 0) if isinstance(msg.get("time"), dict) else 0
+            if since_ts and created and created < since_ts:
+                continue
+            msg_err = _extract_error_text(msg)
+            if msg_err:
+                guard.record_error(msg_err)
+                return True
+            if msg.get("type") == "idle" and created >= since_ts:
+                return True
         return False
 
     async def _fetch_session_records(

@@ -169,3 +169,23 @@ async def test_http_client_parses_sse_events(tmp_path: Path) -> None:
     events = [evt async for evt in client.stream_events(directory=tmp_path)]
     assert [e["type"] for e in events] == ["server.connected", "session.idle"]
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_send_prompt_not_capped_at_60s(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    recorded_timeouts: list[dict[str, float | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_timeouts.append(dict(request.extensions.get("timeout", {})))
+        return httpx.Response(200, json={"data": {"id": "msg_u1", "type": "user", "time": {"created": 1000}}})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    await client.send_prompt("ses_1", "hello", directory=tmp_path)
+    await client.send_prompt("ses_1", "hello", directory=tmp_path, timeout=900.0)
+
+    assert recorded_timeouts[0]["connect"] == 5.0
+    assert recorded_timeouts[0]["read"] is None
+    assert recorded_timeouts[1]["connect"] == 5.0
+    assert recorded_timeouts[1]["read"] == 900.0
+    await client.close()

@@ -67,6 +67,7 @@ class TokenGuard:
     _seen_tool_calls: set[str] = field(default_factory=set)
     _last_breadcrumb: str = ""
     _last_progress_at: float = 0.0
+    _last_event_at: float = field(default_factory=time.monotonic)
     _progress_counter: float = 0.0
     _is_idle: bool = False
     _error_message: str | None = None
@@ -80,6 +81,27 @@ class TokenGuard:
     def error_message(self) -> str | None:
         return self._error_message
 
+    @property
+    def last_event_at(self) -> float:
+        """Monotonic timestamp of the most recent SSE event processed for this session."""
+        return self._last_event_at
+
+    def record_error(self, message: str) -> None:
+        """Record a sanitized error detected outside SSE and mark the turn idle."""
+        self._error_message = sanitize_text(message, self.extra_secrets)
+        self._is_idle = True
+
+    async def emit_heartbeat(self, elapsed_s: int, on_progress: ProgressCallback | None) -> None:
+        """Emit a periodic progress heartbeat when SSE has been quiet."""
+        if on_progress is None:
+            return
+        self._last_progress_at = time.monotonic()
+        self._progress_counter += 1.0
+        await on_progress(
+            self._progress_counter,
+            f"-> [heartbeat] OpenCode session {self.session_id} working ({elapsed_s}s elapsed)",
+        )
+
     async def feed_event(
         self,
         event: dict[str, Any],
@@ -89,6 +111,8 @@ class TokenGuard:
         evt_session = _extract_session_id(event)
         if evt_session is not None and evt_session != self.session_id:
             return
+
+        self._last_event_at = time.monotonic()
 
         evt_type = str(event.get("type", ""))
         data = event.get("data") if isinstance(event.get("data"), dict) else event.get("properties")
@@ -197,8 +221,11 @@ class TokenGuard:
                 )
 
         raw_summary = "\n\n".join(p.strip() for p in text_parts if p and p.strip()).strip()
-        if not raw_summary and self._error_message:
-            raw_summary = self._error_message
+        if self._error_message:
+            if not raw_summary:
+                raw_summary = self._error_message
+            elif self._error_message not in raw_summary:
+                raw_summary = f"Session error: {self._error_message}\n\n{raw_summary}"
         if not raw_summary:
             raw_summary = "Worker completed without a textual summary."
 

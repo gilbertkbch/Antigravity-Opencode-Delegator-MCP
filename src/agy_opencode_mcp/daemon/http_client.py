@@ -54,7 +54,7 @@ class OpenCodeClient:
         *,
         directory: Path | None = None,
         json_body: dict[str, Any] | None = None,
-        timeout: float | None = None,
+        timeout: float | httpx.Timeout | None = None,
         retry_on_disconnect: bool = True,
     ) -> Any:
         await self.daemon.ensure_running(directory)
@@ -192,6 +192,7 @@ class OpenCodeClient:
         model_id: str | None = None,
         variant: str | None = None,
         directory: Path | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"text": text, "autoApprove": True}
         if provider and model_id:
@@ -199,12 +200,19 @@ class OpenCodeClient:
             if variant:
                 model_obj["variant"] = variant
             body["model"] = model_obj
+        # Override the shared client's 120s read timeout so synchronous /prompt turns
+        # can run up to the caller's wall_clock_s (or unbounded when timeout is None).
+        req_timeout = (
+            httpx.Timeout(timeout, connect=5.0)
+            if timeout is not None
+            else httpx.Timeout(None, connect=5.0)
+        )
         payload = await self._request(
             "POST",
             f"/api/session/{session_id}/prompt",
             directory=directory,
             json_body=body,
-            timeout=60.0,
+            timeout=req_timeout,
         )
         data = self._unwrap_data(payload)
         return data if isinstance(data, dict) else {}

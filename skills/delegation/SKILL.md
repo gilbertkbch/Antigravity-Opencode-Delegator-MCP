@@ -25,11 +25,15 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 
 - **Default model**: Omit `model` by default so the MCP server uses `opencode/deepseek-v4.1-flash-free` (`OPENCODE_DEFAULT_PROVIDER=opencode`, `OPENCODE_DEFAULT_MODEL=deepseek-v4.1-flash-free`).
 - **Automatic reasoning variant**: omit `variant` (or leave it at `default`) and the server selects the model's `high` reasoning variant when it is advertised, otherwise the model default. Set `variant` explicitly (`low`/`high`/`max`/`thinking`) only to override.
-- **On rate limit or model/provider error** (for example HTTP 429, quota/capacity error, or `session.error` while using `opencode/deepseek-v4.1-flash-free`):
-  1. **STOP** automatic retries on the failing free model.
+- **On out-of-tokens, rate-limit, or model/provider error** (for example, session reports out of tokens, HTTP 429, quota/capacity error, or `session.error` while using `opencode/deepseek-v4.1-flash-free`):
+  1. **STOP** automatic retries on the failing model.
   2. Call `opencode_list_models` to inspect the models and providers currently available in OpenCode.
-  3. **Ask the user** before switching models (never silently switch to a paid model without approval): ask whether they want to switch to the **paid version of DeepSeek v4.1 Flash** (e.g., `deepseek/deepseek-flash` or the paid DeepSeek Flash entry listed by `opencode_list_models`) **OR** **specify another model** available in OpenCode.
-  4. Retry with the user's chosen `model={"provider": "<provider>", "id": "<model_id>"}` (reusing `session_id` if a session already exists).
+  3. **Trigger the native `ask_question` tool** (never silently switch to a paid model without approval) to ask the user whether they want to switch to another model, offering these options in order (the `ask_question` UI automatically adds an "Other" option for a user-designated model):
+     - `deepseek-flash` (paid)
+     - `subq-savant-1.4`
+     - `muse-ember-1.1-free`
+     - User-designated model (if the user selects "Other" or specifies another model ID/provider)
+  4. Retry with the user's chosen `model={"provider": "<provider>", "id": "<model_id>"}` (resolving the exact provider and model ID from `opencode_list_models`, and reusing `session_id` if a session already exists).
 
 ## Session Continuity (`session_id`)
 
@@ -37,10 +41,11 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 - Pass the returned `session_id` back to `delegate_build` (or `delegate_discover`) on subsequent turns so the worker retains prior reasoning without cold-start overhead.
 - Scope is **never sticky**: re-authorize only the files needed for the current turn (for example, omit test files when fixing implementation code in iteration 2 of a test-fix loop).
 
-## Server Lifecycle & Startup
+## Server Lifecycle, Timeouts & Heartbeats
 
 - The server auto-spawns `opencode serve` for the target `directory` with **up to 3 startup attempts** (exponential backoff) and returns `status: "failed"` if all attempts fail.
 - With `OPENCODE_AUTO_SERVE=false`, it never spawns implicitly: it reuses an already-running daemon for the same directory or **fails fast** with an actionable error. Start it explicitly with `opencode_server_control` `action="restart"`, or leave auto-serve enabled.
+- **Long-running turns & keep-alive**: `limits.wall_clock_s` defaults to `900`s (15 min; ceiling `7200`s) and `verification.timeout_s` defaults to `300`s (5 min). `send_prompt` honors the full `wall_clock_s` budget (not capped at 60s), while `_run_turn_streamed` emits periodic `notifications/progress` heartbeats (~every 30s) when SSE is quiet and checks daemon/session error state in its fallback poll instead of polling `/message` every 1s.
 
 ## Escalation & Cost Discipline
 
