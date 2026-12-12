@@ -6,6 +6,33 @@ DISCLAIMER: this project is coded with AI-assistance, with human reviewed code, 
 
 ---
 
+## Benchmark Results: AGY Only vs. AGY + OpenCode Delegation
+
+Setup in **token_usage_comparison** is used to test token usage. Antigravity was run against the same prompt and stub codebase in the **token_usage_comparison** folder in two isolated setups:
+1. **AGY Only:** `opencode-delegation` skill disabled; Antigravity authored all code directly.
+2. **AGY + OpenCode:** `opencode-delegation` skill and MCP enabled; Antigravity delegated all code authoring via `delegate_build` and verified the output.
+
+- **Task (`jlq` CLI package):** Implement `jlq/resolve.py`, `jlq/expr.py`, and `jlq/cli.py` (nested field/index resolution, `or`/`and` filter parser with strict JSON type semantics, JSONL streaming CLI with `--filter`, `--project`, `--format json|lines`, and exit-code `2` error handling) without modifying `test_jlq.py` or `jlq/__main__.py`.
+- **Verification:** `python test_jlq.py` (21 end-to-end CLI tests).
+- **Models:** Host `Gemini 4 Hydrogen (Medium)` | Worker `opencode/deepseek-v4.1-flash-free` (`$0.00`).
+
+### Antigravity Host Token Usage
+
+| Metric | AGY Only | AGY + OpenCode | Delta |
+|---|---:|---:|---:|
+| **Verification (`test_jlq.py`)** | `21 / 21` passed | `21 / 21` passed | Parity |
+| **AGY LLM Turns** | `10` | `6` | **`-40.0%`** (`-4`) |
+| **AGY Input (uncached)** | `44,347` | `33,309` | **`-24.9%`** (`-11,038`) |
+| **AGY Cache Read** | `226,720` | `100,997` | **`-55.5%`** (`-125,723`) |
+| **AGY Output** | `11,086` | `3,456` | **`-68.8%`** (`-7,630`) |
+| **AGY Total (excl. cache read)** | **`55,433`** | **`36,765`** | **`-33.7%`** (`-18,668`) |
+| **AGY Total (incl. cache read)** | **`282,153`** | **`137,762`** | **`-51.2%`** (`-144,391`) |
+| **OpenCode Worker Cost** | `N/A` | **`$0.00`** | Free tier |
+| **Wall-Clock Duration** | `~1m 16s` | `~2m 04s` | `+48s` |
+
+- **Latency trade-off:** Delegation added ~48s of end-to-end latency (`~1m 16s` vs. `~2m 04s`) from MCP dispatch and subagent reasoning, making it best suited for multi-file implementations, refactors, and iterative test-fix loops.
+- **Caveat:** same experiment is done on one-line changes, it shows ~10-20% token usage increase when forced to delegate, due to passing context and receiving results from the MCP Server.
+
 ## Architecture Overview
 
 ```mermaid
@@ -130,37 +157,6 @@ Restart Antigravity after setup to load the MCP server and plugin.
 | `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
 
 ---
-
-## Benchmark Results: AGY Only vs. AGY + OpenCode Delegation
-
-Setup in **token_usage_comparison** is used to test token usage. Antigravity was run against the same prompt and stub codebase in the **token_usage_comparison** folder in two isolated setups:
-1. **AGY Only:** `opencode-delegation` skill disabled; Antigravity authored all code directly.
-2. **AGY + OpenCode:** `opencode-delegation` skill and MCP enabled; Antigravity delegated all code authoring via `delegate_build` and verified the output.
-
-- **Task (`jlq` CLI package):** Implement `jlq/resolve.py`, `jlq/expr.py`, and `jlq/cli.py` (nested field/index resolution, `or`/`and` filter parser with strict JSON type semantics, JSONL streaming CLI with `--filter`, `--project`, `--format json|lines`, and exit-code `2` error handling) without modifying `test_jlq.py` or `jlq/__main__.py`.
-- **Verification:** `python test_jlq.py` (21 end-to-end CLI tests).
-- **Models:** Host `Gemini 4 Hydrogen (Medium)` | Worker `opencode/deepseek-v4.1-flash-free` (`$0.00`).
-
-### Antigravity Host Token Usage
-
-| Metric | AGY Only | AGY + OpenCode | Delta |
-|---|---:|---:|---:|
-| **Verification (`test_jlq.py`)** | `21 / 21` passed | `21 / 21` passed | Parity |
-| **AGY LLM Turns** | `10` | `6` | **`-40.0%`** (`-4`) |
-| **AGY Input (uncached)** | `44,347` | `33,309` | **`-24.9%`** (`-11,038`) |
-| **AGY Cache Read** | `226,720` | `100,997` | **`-55.5%`** (`-125,723`) |
-| **AGY Output** | `11,086` | `3,456` | **`-68.8%`** (`-7,630`) |
-| **AGY Total (excl. cache read)** | **`55,433`** | **`36,765`** | **`-33.7%`** (`-18,668`) |
-| **AGY Total (incl. cache read)** | **`282,153`** | **`137,762`** | **`-51.2%`** (`-144,391`) |
-| **OpenCode Worker Cost** | `N/A` | **`$0.00`** | Free tier |
-| **Wall-Clock Duration** | `~1m 16s` | `~2m 04s` | `+48s` |
-
-### Observations
-
-- **Host token savings at $0 worker cost:** Delegation cut AGY output tokens by **68.8%**, uncached total by **33.7%**, and total tokens including cache reads by **51.2%** while incurring **$0.00** on the OpenCode worker using Deepseek V4.1 Flasf Free (other models may incur cost).
-- **Scope Guard in action:** Running `python test_jlq.py` inside the worker created untracked bytecode (`jlq/__pycache__/expr.cpython-314.pyc`, `jlq/__pycache__/resolve.cpython-314.pyc`), which the post-run git Scope Guard caught as `scope_violation`, leaving the working tree intact and archiving the audit log. Adding `__pycache__/` to the target repo's `.gitignore` avoids false positives from Python bytecode.
-- **Latency trade-off:** Delegation added ~48s of end-to-end latency (`~1m 16s` vs. `~2m 04s`) from MCP dispatch and subagent reasoning, making it best suited for multi-file implementations, refactors, and iterative test-fix loops.
-- **Caveat:** same experiment is done on one-line changes, it shows ~10-20% token usage increase when forced to delegate, due to passing context and receiving results from the MCP Server.
 
 <details>
 <summary>OpenCode Worker Token Breakdown & Session Audit IDs</summary>
