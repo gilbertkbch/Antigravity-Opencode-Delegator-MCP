@@ -2,7 +2,7 @@
 
 A Python stdio MCP server for Google Antigravity that delegates coding and codebase exploration to persistent OpenCode subagents with enforced git scope boundaries, live streaming token governance, independent verification, and automatic markdown archival. Best for saving AGY tokens in multi-file implementations, refactors, and iterative test-fix loops. For small changes, delegation is not recommended.
 
-DISCLAIMER: this project is coded with AI-assistance, with human reviewed code, test results and document output. This codebase is a by-product for my game development project.
+DISCLAIMER: this project is coded with AI-assistance, with human reviewed code, test results and document output. This codebase is a by-product for my game development project. Not extensively tested in macOS and Linux.
 
 ---
 
@@ -141,6 +141,34 @@ Example: `./setup.sh --dev --target-repo /path/to/target-repo`
 > **Target repository `.gitignore`:** If you didn't pass `--target-repo` (or add a new target repo later), add `.opencode-serve.pid`, `.agents/opencode/`, and `.agents/discovery/` to that repo's `.gitignore` so session archives and daemon lockfiles aren't tracked.
 
 **Restart Antigravity after setup to load the MCP server and plugin.**
+
+---
+
+## Uninstalling
+
+Reverse the installation from the repository root. Requires Git only when using `--target-repo`, and Python 3.11+.
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
+
+```bash
+# macOS / Linux
+chmod +x uninstall.sh && ./uninstall.sh
+```
+
+By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json`, deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, and preserve legacy delete Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved.
+
+Options:
+- `--dry-run`: preview removals without writing files (no backups, deletions, or directory creation).
+- `--target-repo /path/to/repo`: remove the recommended `.gitignore` entries added by setup (repeatable); unrelated entries and the file's existing CRLF/LF line endings are preserved.
+- `--remove-venv`: also delete the repository `.venv` and `src/agy_opencode_delegation_mcp.egg-info` (only when explicitly passed).
+- `--install-prerequisites`: allow the launcher to install a missing Python 3.11+ via `winget` (Windows) or Homebrew (macOS).
+
+Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
+
+**Restart Antigravity after uninstalling to apply removal of the MCP server and plugin.**
 
 ---
 
