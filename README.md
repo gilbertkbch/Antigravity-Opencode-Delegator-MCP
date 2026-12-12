@@ -7,11 +7,11 @@
 <h3><em>Added Executor Scope &amp; Token Governance</em></h3>
 
 <p>
-  <img src="https://img.shields.io/badge/HOST-GOOGLE%20ANTIGRAVITY-8E24AA?style=for-the-badge&logo=googlegemini&logoColor=white" alt="Host: Google Antigravity" />
-  <img src="https://img.shields.io/badge/WORKER-DEEPSEEK%20V4.1%20FLASH%20FREE-4E6EF2?style=for-the-badge" alt="Executor: Opencode" />
+  <img src="https://img.shields.io/badge/HOST-GOOGLE%20ANTIGRAVITY-8E24AA?style=for-the-badge" alt="Host: Google Antigravity" />
+  <img src="https://img.shields.io/badge/EXECUTOR-DEEPSEEK%20V4.1%20FLASH%20FREE-4E6EF2?style=for-the-badge" alt="Executor: Opencode" />
   <img src="https://img.shields.io/badge/GOVERNANCE-GIT%20SCOPE%20GUARD%20%E2%80%A2%20TOKEN%20GUARD-00C853?style=for-the-badge" alt="Governance: Git Scope Guard and Token Guard" />
   <br />
-  <img src="https://img.shields.io/badge/PROTOCOL-MCP%20STDIO-0066CC?style=for-the-badge&logo=python&logoColor=white" alt="Protocol: https://py.sdk.modelcontextprotocol.io/" />
+  <img src="https://img.shields.io/badge/PROTOCOL-MCP%20STDIO-0066CC?style=for-the-badge" alt="Protocol: https://py.sdk.modelcontextprotocol.io/" />
   <img src="https://img.shields.io/badge/PYTHON-3.11%2B-FFC107?style=for-the-badge" alt="Python 3.11+" />
 </p>
 
