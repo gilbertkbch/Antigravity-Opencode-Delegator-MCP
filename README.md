@@ -57,7 +57,7 @@ flowchart TB
 
     subgraph REPO["Target Git Repo"]
         WORK["Tracked source files"]
-        ARCH[".agents/ archives"]
+        ARCH[".agents/opencode"]
     end
 
     SKILL -.->|"guides delegation"| L2
@@ -72,14 +72,10 @@ flowchart TB
     L3 -->|"structured JSON result"| SKILL
 ```
 
-- **Layer 1 — Runtime Substrate (`src/agy_opencode_mcp/daemon/`)**
+- **Runtime Substrate (`src/agy_opencode_mcp/daemon/`)**
   - Spawns and monitors a persistent `opencode serve --port 0 --hostname 127.0.0.1` daemon on an ephemeral OS-assigned port.
   - Keeps OpenCode's ephemeral `Basic` auth password in memory only.
-  - Uses a pooled `httpx.AsyncClient` with pre-dispatch health checks (`GET /api/info`), up to 3 startup retries (exponential backoff), and SQLite-backed `session_id` passthrough. With `OPENCODE_AUTO_SERVE=false`, it never spawns implicitly — only reusing a running daemon for the same directory or failing fast.
-- **Layer 2 — Delegation Contract (`src/agy_opencode_mcp/contract/`, `verify/`)**
-  - Enforces typed work orders (`objective`, `target_files`, `invariants`, `verification`, `session_id`, `directory`) and pre-dispatch boundary checks (non-empty scope, normalized relative paths, traversal/symlink containment, `.gitignore`, session/directory validation).
-  - Runs a pre/post git Scope Guard (`git status --porcelain=v1 -z -uall` + `git diff --name-only -z HEAD`), an independent server-side verification runner, and an isolated read-only `delegate_discover` tool.
-- **Layer 3 — Output Governance (`src/agy_opencode_mcp/stream/`, `session/`)**
+- **Output Governance (`src/agy_opencode_mcp/stream/`, `session/`)**
   - Streams `/api/event` SSE through `TokenGuard`: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is set, redacts secrets, and enforces `max_output_chars` (default `5000`).
   - Returns structured JSON (`{status, session_id, files_changed, scope_violations, verification_results, token_usage, summary, artifact_path}`) and archives full transcripts, tool calls, cost, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
 
