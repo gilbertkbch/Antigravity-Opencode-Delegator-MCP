@@ -92,7 +92,11 @@ def install_mcp_config(
     config: dict[str, object] = {}
     if config_path.exists():
         try:
-            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            raw_text = config_path.read_text(encoding="utf-8-sig")
+            if raw_text.strip():
+                loaded = json.loads(raw_text)
+            else:
+                loaded = {}
         except (OSError, json.JSONDecodeError) as exc:
             raise SetupError(f"Cannot read valid JSON from {config_path}: {exc}") from exc
         if not isinstance(loaded, dict):

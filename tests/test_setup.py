@@ -75,6 +75,41 @@ def test_invalid_mcp_config_is_not_modified(tmp_path: Path) -> None:
     assert config_path.read_text(encoding="utf-8") == "not json"
 
 
+def test_nonexistent_mcp_config_creates_parent_dirs_and_file(tmp_path: Path) -> None:
+    config_path = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    executable = tmp_path / ".venv" / "bin" / "agy-opencode-mcp"
+
+    result = setup.install_mcp_config(config_path, executable)
+    assert "Registered MCP server" in result
+    assert config_path.is_file()
+    configured = json.loads(config_path.read_text(encoding="utf-8"))
+    assert configured["mcpServers"][setup.SERVER_NAME]["command"] == str(executable.resolve())
+    assert not list(config_path.parent.glob("mcp_config.json.backup-*"))
+
+
+@pytest.mark.parametrize("initial_content", ["", "   \n\t\n"])
+def test_empty_mcp_config_is_populated_and_idempotent(
+    tmp_path: Path, initial_content: str
+) -> None:
+    config_path = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(initial_content, encoding="utf-8")
+    executable = tmp_path / ".venv" / "bin" / "agy-opencode-mcp"
+
+    dry_result = setup.install_mcp_config(config_path, executable, dry_run=True)
+    assert "Would add MCP registration" in dry_result
+    assert config_path.read_text(encoding="utf-8") == initial_content
+
+    result = setup.install_mcp_config(config_path, executable)
+    assert "Registered MCP server" in result
+    configured = json.loads(config_path.read_text(encoding="utf-8"))
+    assert configured["mcpServers"][setup.SERVER_NAME]["command"] == str(executable.resolve())
+    assert len(list(config_path.parent.glob("mcp_config.json.backup-*"))) == 1
+
+    second_result = setup.install_mcp_config(config_path, executable)
+    assert "already current" in second_result
+
+
 def test_plugin_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -> None:
     destination = tmp_path / "plugin"
     setup.install_plugin(setup.PLUGIN_SOURCE, destination)
