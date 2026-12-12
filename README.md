@@ -123,7 +123,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 chmod +x setup.sh && ./setup.sh
 ```
 
-The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/antigravity/mcp_config.json`, and installs the [companion plugin/skill](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md) to `~/.gemini/config/plugins/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries.
+The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/config/mcp_config.json`, and installs the [companion plugin/skill](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md) to `~/.gemini/config/plugins/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries.
 
 Options:
 - `--dry-run`: preview planned changes without writing files.

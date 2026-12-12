@@ -158,6 +158,40 @@ def test_main_dry_run_uses_no_filesystem_writes(
     assert not (tmp_path / "home").exists()
 
 
+def test_main_defaults_to_gemini_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "userhome"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(setup, "ensure_git", lambda **kwargs: None)
+    monkeypatch.setattr(
+        setup,
+        "prepare_venv",
+        lambda **kwargs: tmp_path / ".venv" / "bin" / "agy-opencode-mcp",
+    )
+    recorded: dict[str, Path] = {}
+
+    def fake_install_mcp_config(
+        config_path: Path, executable: Path, *, force: bool = False, dry_run: bool = False
+    ) -> str:
+        recorded["config_path"] = config_path
+        return "dry-run"
+
+    def fake_install_plugin(
+        source: Path, destination: Path, *, force: bool = False, dry_run: bool = False
+    ) -> str:
+        recorded["plugin_dir"] = destination
+        return "dry-run"
+
+    monkeypatch.setattr(setup, "install_mcp_config", fake_install_mcp_config)
+    monkeypatch.setattr(setup, "install_plugin", fake_install_plugin)
+
+    result = setup.main(["--dry-run"])
+    assert result == 0
+    assert recorded["config_path"] == fake_home / ".gemini" / "config" / "mcp_config.json"
+    assert recorded["plugin_dir"] == fake_home / ".gemini" / "config" / "plugins" / setup.PLUGIN_NAME
+
+
 def test_incompatible_venv_requires_explicit_recreate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

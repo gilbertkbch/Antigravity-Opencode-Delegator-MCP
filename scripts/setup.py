@@ -372,7 +372,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         config_path = (
             args.config_path
-            or Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+            or Path.home() / ".gemini" / "config" / "mcp_config.json"
         ).expanduser()
         plugin_dir = (
             args.plugin_dir
