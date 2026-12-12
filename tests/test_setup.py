@@ -1,0 +1,170 @@
+"""Tests for the cross-platform installation helper."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("agy_setup", ROOT / "scripts" / "setup.py")
+assert SPEC is not None and SPEC.loader is not None
+setup = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(setup)
+
+
+def test_platform_specific_entrypoints(tmp_path: Path) -> None:
+    venv = tmp_path / ".venv"
+    assert setup.venv_python_path(venv, "win32") == venv / "Scripts" / "python.exe"
+    assert setup.venv_python_path(venv, "darwin") == venv / "bin" / "python"
+    assert setup.entrypoint_path(venv, "win32") == venv / "Scripts" / "agy-opencode-mcp.exe"
+    assert setup.entrypoint_path(venv, "darwin") == venv / "bin" / "agy-opencode-mcp"
+
+
+def test_mcp_config_preserves_existing_settings_and_is_idempotent(tmp_path: Path) -> None:
+    config_path = tmp_path / "mcp_config.json"
+    original = {
+        "theme": "dark",
+        "mcpServers": {"another-server": {"command": "other", "args": ["--safe"]}},
+    }
+    config_path.write_text(json.dumps(original), encoding="utf-8")
+    executable = tmp_path / ".venv" / "bin" / "agy-opencode-mcp"
+
+    setup.install_mcp_config(config_path, executable)
+    configured = json.loads(config_path.read_text(encoding="utf-8"))
+
+    assert configured["theme"] == "dark"
+    assert configured["mcpServers"]["another-server"] == original["mcpServers"]["another-server"]
+    entry = configured["mcpServers"][setup.SERVER_NAME]
+    assert entry["command"] == str(executable.resolve())
+    assert entry["env"] == setup.DEFAULT_ENV
+    assert len(list(tmp_path.glob("mcp_config.json.backup-*"))) == 1
+
+    result = setup.install_mcp_config(config_path, executable)
+    assert "already current" in result
+    assert len(list(tmp_path.glob("mcp_config.json.backup-*"))) == 1
+
+
+def test_mcp_config_conflict_requires_force_and_retains_backup(tmp_path: Path) -> None:
+    config_path = tmp_path / "mcp_config.json"
+    original = {"mcpServers": {setup.SERVER_NAME: {"command": "old"}}}
+    config_path.write_text(json.dumps(original), encoding="utf-8")
+    executable = tmp_path / "new-executable"
+
+    with pytest.raises(setup.SetupError, match="--force"):
+        setup.install_mcp_config(config_path, executable)
+    assert json.loads(config_path.read_text(encoding="utf-8")) == original
+
+    setup.install_mcp_config(config_path, executable, force=True)
+    assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"][
+        setup.SERVER_NAME
+    ]["command"] == str(executable.resolve())
+    backups = list(tmp_path.glob("mcp_config.json.backup-*"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8")) == original
+
+
+def test_invalid_mcp_config_is_not_modified(tmp_path: Path) -> None:
+    config_path = tmp_path / "mcp_config.json"
+    config_path.write_text("not json", encoding="utf-8")
+    with pytest.raises(setup.SetupError, match="valid JSON"):
+        setup.install_mcp_config(config_path, tmp_path / "server")
+    assert config_path.read_text(encoding="utf-8") == "not json"
+
+
+def test_plugin_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -> None:
+    destination = tmp_path / "plugin"
+    setup.install_plugin(setup.PLUGIN_SOURCE, destination)
+    installed_manifest = destination / "plugin.json"
+    original = installed_manifest.read_bytes()
+    assert installed_manifest.is_file()
+    assert (destination / "skills" / setup.PLUGIN_NAME / "SKILL.md").is_file()
+
+    result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)
+    assert "already current" in result
+    assert not list(tmp_path.glob("plugin.backup-*"))
+
+    installed_manifest.write_text("locally changed", encoding="utf-8")
+    with pytest.raises(setup.SetupError, match="--force"):
+        setup.install_plugin(setup.PLUGIN_SOURCE, destination)
+
+    setup.install_plugin(setup.PLUGIN_SOURCE, destination, force=True)
+    assert installed_manifest.read_bytes() == original
+    backups = list(tmp_path.glob("plugin.backup-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "plugin.json").read_text(encoding="utf-8") == "locally changed"
+
+
+def test_dry_run_writes_neither_config_nor_plugin(tmp_path: Path) -> None:
+    config_path = tmp_path / "nested" / "mcp_config.json"
+    plugin_dir = tmp_path / "plugins" / setup.PLUGIN_NAME
+    setup.install_mcp_config(config_path, tmp_path / "server", dry_run=True)
+    setup.install_plugin(setup.PLUGIN_SOURCE, plugin_dir, dry_run=True)
+    assert not config_path.exists()
+    assert not config_path.parent.exists()
+    assert not plugin_dir.exists()
+    assert not plugin_dir.parent.exists()
+
+
+def test_target_gitignore_update_is_scoped_and_idempotent(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    ignore_path = repo / ".gitignore"
+    ignore_path.write_text("# Existing\n", encoding="utf-8")
+
+    setup.update_target_gitignore(repo)
+    content = ignore_path.read_text(encoding="utf-8")
+    assert content.startswith("# Existing\n")
+    for entry in setup.IGNORE_ENTRIES:
+        assert content.splitlines().count(entry) == 1
+
+    result = setup.update_target_gitignore(repo)
+    assert "already current" in result
+    assert ignore_path.read_text(encoding="utf-8") == content
+
+
+def test_target_gitignore_dry_run_and_non_repository(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+    setup.update_target_gitignore(repo, dry_run=True)
+    assert not (repo / ".gitignore").exists()
+
+    ordinary_directory = tmp_path / "ordinary"
+    ordinary_directory.mkdir()
+    with pytest.raises(setup.SetupError, match="Invalid target repository"):
+        setup.update_target_gitignore(ordinary_directory, dry_run=True)
+
+
+def test_main_dry_run_uses_no_filesystem_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(setup, "ensure_git", lambda **kwargs: None)
+    monkeypatch.setattr(
+        setup,
+        "prepare_venv",
+        lambda **kwargs: tmp_path / ".venv" / "bin" / "agy-opencode-mcp",
+    )
+    config_path = tmp_path / "home" / "mcp_config.json"
+    plugin_dir = tmp_path / "home" / "plugin"
+    result = setup.main(
+        ["--dry-run", "--config-path", str(config_path), "--plugin-dir", str(plugin_dir)]
+    )
+    assert result == 0
+    assert not (tmp_path / "home").exists()
+
+
+def test_incompatible_venv_requires_explicit_recreate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(setup, "REPO_ROOT", tmp_path)
+    venv = tmp_path / ".venv"
+    venv.mkdir()
+    with pytest.raises(setup.SetupError, match="--recreate-venv"):
+        setup.prepare_venv(dev=False, recreate=False, dry_run=True)
+    setup.prepare_venv(dev=False, recreate=True, dry_run=True)
+    assert venv.exists(), "dry-run must not remove the existing environment"

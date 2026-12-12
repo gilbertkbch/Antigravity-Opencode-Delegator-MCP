@@ -1,0 +1,255 @@
+"""Pooled async HTTP client for the OpenCode v2 HTTP API."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .manager import DaemonManager
+
+
+class OpenCodeHTTPError(RuntimeError):
+    """Raised when the OpenCode HTTP API returns an error status."""
+
+    def __init__(self, status_code: int, message: str, body: str = "") -> None:
+        super().__init__(f"OpenCode HTTP {status_code}: {message}")
+        self.status_code = status_code
+        self.message = message
+        self.body = body
+
+
+class OpenCodeClient:
+    """Connection-pooled HTTP client with Basic auth injection and crash retry."""
+
+    def __init__(self, daemon: DaemonManager, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.daemon = daemon
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            kwargs: dict[str, Any] = {
+                "limits": httpx.Limits(max_keepalive_connections=10, max_connections=20),
+                "timeout": httpx.Timeout(30.0, connect=5.0, read=120.0),
+            }
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            self._client = httpx.AsyncClient(**kwargs)
+        return self._client
+
+    async def close(self) -> None:
+        """Close the underlying connection pool."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        directory: Path | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        retry_on_disconnect: bool = True,
+    ) -> Any:
+        await self.daemon.ensure_running(directory)
+        attempts = 2 if retry_on_disconnect else 1
+
+        for attempt in range(attempts):
+            client = self._get_client()
+            url = f"{self.daemon.base_url}{path}"
+            headers = {"Authorization": self.daemon.credentials.auth_header()}
+            try:
+                resp = await client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    json=json_body,
+                    timeout=timeout,
+                )
+            except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                if attempt == 0 and retry_on_disconnect:
+                    await self.daemon.restart(directory)
+                    continue
+                raise OpenCodeHTTPError(503, f"Connection to OpenCode daemon failed: {exc}") from exc
+
+            if resp.status_code >= 400:
+                msg = resp.text[:400]
+                try:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict) and parsed.get("message"):
+                        msg = str(parsed["message"])
+                except ValueError:
+                    pass
+                raise OpenCodeHTTPError(resp.status_code, msg, resp.text)
+
+            if resp.status_code == 204 or not resp.content:
+                return None
+            return resp.json()
+
+        raise OpenCodeHTTPError(503, "Failed to reach OpenCode daemon")
+
+    @staticmethod
+    def _unwrap_data(payload: Any) -> Any:
+        if isinstance(payload, dict) and "data" in payload:
+            return payload["data"]
+        return payload
+
+    async def get_info(self, directory: Path | None = None) -> dict[str, Any]:
+        payload = await self._request("GET", "/api/info", directory=directory)
+        return payload if isinstance(payload, dict) else {}
+
+    async def list_models(self, directory: Path | None = None) -> list[dict[str, Any]]:
+        payload = await self._request("GET", "/api/model", directory=directory)
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, list) else []
+
+    async def get_model_variants(
+        self,
+        provider: str | None,
+        model_id: str | None,
+        directory: Path | None = None,
+    ) -> list[str]:
+        """Return the reasoning/effort variant IDs advertised for a model."""
+        if not provider or not model_id:
+            return []
+        for entry in await self.list_models(directory=directory):
+            if not isinstance(entry, dict):
+                continue
+            prov = str(entry.get("providerID") or entry.get("provider") or "")
+            mid = str(entry.get("modelID") or entry.get("id") or "")
+            if prov != provider or mid != model_id:
+                continue
+            raw_variants: Any = entry.get("variants")
+            if raw_variants is None:
+                capabilities = entry.get("capabilities")
+                if isinstance(capabilities, dict):
+                    raw_variants = capabilities.get("variants")
+            if not isinstance(raw_variants, list):
+                return []
+            variants: list[str] = []
+            for variant in raw_variants:
+                if isinstance(variant, str):
+                    variants.append(variant)
+                elif isinstance(variant, dict) and variant.get("id"):
+                    variants.append(str(variant["id"]))
+            return variants
+        return []
+
+    async def create_session(self, title: str | None = None, directory: Path | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if title:
+            body["title"] = title
+        payload = await self._request("POST", "/api/session", directory=directory, json_body=body)
+        data = self._unwrap_data(payload)
+        if not isinstance(data, dict) or "id" not in data:
+            raise OpenCodeHTTPError(502, f"Unexpected /api/session response: {payload!r}")
+        return data
+
+    async def get_session(self, session_id: str, directory: Path | None = None) -> dict[str, Any]:
+        payload = await self._request("GET", f"/api/session/{session_id}", directory=directory)
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, dict) else {}
+
+    async def get_messages(self, session_id: str, directory: Path | None = None) -> list[dict[str, Any]]:
+        payload = await self._request("GET", f"/api/session/{session_id}/message", directory=directory)
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, list) else []
+
+    async def switch_model(
+        self,
+        session_id: str,
+        provider: str,
+        model_id: str,
+        *,
+        variant: str | None = None,
+        directory: Path | None = None,
+    ) -> dict[str, Any]:
+        """Select the model (and optional reasoning variant) for an existing session."""
+        model_obj: dict[str, str] = {"id": model_id, "providerID": provider}
+        if variant and variant != "default":
+            model_obj["variant"] = variant
+        payload = await self._request(
+            "POST",
+            f"/api/session/{session_id}/model",
+            directory=directory,
+            json_body={"model": model_obj},
+        )
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, dict) else {}
+
+    async def send_prompt(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        provider: str | None = None,
+        model_id: str | None = None,
+        variant: str | None = None,
+        directory: Path | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"text": text, "autoApprove": True}
+        if provider and model_id:
+            model_obj: dict[str, str] = {"providerID": provider, "modelID": model_id}
+            if variant:
+                model_obj["variant"] = variant
+            body["model"] = model_obj
+        payload = await self._request(
+            "POST",
+            f"/api/session/{session_id}/prompt",
+            directory=directory,
+            json_body=body,
+            timeout=60.0,
+        )
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, dict) else {}
+
+    async def abort_session(self, session_id: str, directory: Path | None = None) -> bool:
+        await self._request(
+            "POST",
+            f"/api/session/{session_id}/abort",
+            directory=directory,
+            json_body={},
+            retry_on_disconnect=False,
+        )
+        return True
+
+    async def stream_events(self, directory: Path | None = None) -> AsyncIterator[dict[str, Any]]:
+        """Yield parsed JSON event objects from OpenCode's SSE `/api/event` endpoint."""
+        await self.daemon.ensure_running(directory)
+        client = self._get_client()
+        url = f"{self.daemon.base_url}/api/event"
+        headers = {
+            "Authorization": self.daemon.credentials.auth_header(),
+            "Accept": "text/event-stream",
+        }
+        async with client.stream(
+            "GET",
+            url,
+            headers=headers,
+            timeout=httpx.Timeout(None, connect=5.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")
+                raise OpenCodeHTTPError(resp.status_code, "Failed to open event stream", body)
+            data_lines: list[str] = []
+            async for line in resp.aiter_lines():
+                if line == "":
+                    if data_lines:
+                        raw = "\n".join(data_lines)
+                        data_lines.clear()
+                        try:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, dict):
+                                yield parsed
+                        except json.JSONDecodeError:
+                            continue
+                elif line.startswith(":"):
+                    continue
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())

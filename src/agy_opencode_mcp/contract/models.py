@@ -1,0 +1,144 @@
+"""Pydantic models for Layer 2 typed work orders and Layer 3 structured outputs."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class TargetFiles(BaseModel):
+    """Authorized file set for a single mutating turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    modify: list[str] = Field(default_factory=list, description="Existing files the worker may modify.")
+    create: list[str] = Field(default_factory=list, description="New files the worker may create.")
+    read_only: list[str] = Field(default_factory=list, description="Files the worker may read but must not modify.")
+
+
+class VerificationSpec(BaseModel):
+    """Independent server-side verification command configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: str = Field(..., min_length=1, description="Exact shell command re-run by the server after scope passes.")
+    timeout_s: int = Field(default=300, ge=10, le=1800, description="Timeout in seconds for verification execution.")
+
+
+class ModelSpec(BaseModel):
+    """Optional worker model selection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = Field(default=None, description="OpenCode provider ID.")
+    id: str | None = Field(default=None, description="Model ID within the provider.")
+    variant: Literal["default", "low", "high", "max", "thinking"] = Field(
+        default="default",
+        description="Optional reasoning/effort variant.",
+    )
+
+
+class LimitsSpec(BaseModel):
+    """Execution and output guard bounds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_output_chars: int = Field(default=5000, ge=500, le=20000, description="Hard character cap for summary.")
+    wall_clock_s: int = Field(default=900, ge=30, le=7200, description="Hard wall-clock abort timeout in seconds.")
+
+
+class VerificationResult(BaseModel):
+    """Outcome of the server's independent verification run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: str
+    exit_code: int | None = None
+    output_tail: str = ""
+    skipped: bool = False
+
+
+class TokenUsage(BaseModel):
+    """Token and cost telemetry reported by OpenCode for the session/turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input: int = Field(default=0, ge=0)
+    output: int = Field(default=0, ge=0)
+    reasoning: int = Field(default=0, ge=0)
+    cost_usd: float = Field(default=0.0, ge=0.0)
+
+
+class DelegationResult(BaseModel):
+    """Structured JSON output for `delegate_build`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "failed", "scope_violation", "verification_failed", "timeout", "aborted"]
+    session_id: str
+    files_changed: list[str] = Field(default_factory=list)
+    scope_violations: list[str] = Field(default_factory=list)
+    verification_results: VerificationResult
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    summary: str
+    artifact_path: str = ""
+
+
+class DiscoveryResult(BaseModel):
+    """Structured JSON output for `delegate_discover`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "failed", "scope_violation", "timeout", "aborted"]
+    session_id: str
+    files_changed: list[str] = Field(default_factory=list)
+    scope_violations: list[str] = Field(default_factory=list)
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    summary: str
+    artifact_path: str = ""
+
+
+class ModelInfo(BaseModel):
+    """Model metadata entry returned by `opencode_list_models`."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: str
+    name: str = ""
+    provider: str = ""
+    free: bool = False
+    context_window: int | None = None
+
+
+class ListModelsResult(BaseModel):
+    """Structured output for `opencode_list_models`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    models: list[ModelInfo] = Field(default_factory=list)
+
+
+class DaemonStatus(BaseModel):
+    """Sanitized runtime status of the managed OpenCode daemon."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state: str
+    pid: int | None = None
+    port: int | None = None
+    hostname: str = "127.0.0.1"
+    cwd: str | None = None
+    uptime_s: float = 0.0
+    restarts: int = 0
+    version: str | None = None
+
+
+class ServerControlResult(BaseModel):
+    """Structured output for `opencode_server_control`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    daemon: DaemonStatus
+    aborted: bool | None = None
+    message: str = ""

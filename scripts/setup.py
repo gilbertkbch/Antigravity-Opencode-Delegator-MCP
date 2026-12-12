@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Install and register the AGY OpenCode Delegation MCP server.
+
+This script uses only the Python standard library. The setup.ps1 and setup.sh
+launchers locate a compatible Python interpreter before invoking it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from typing import Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SERVER_NAME = "agy-opencode-delegation"
+PLUGIN_NAME = "opencode-delegation"
+PLUGIN_SOURCE = REPO_ROOT / "plugins" / PLUGIN_NAME
+DEFAULT_ENV = {
+    "OPENCODE_PORT": "0",
+    "OPENCODE_AUTO_SERVE": "true",
+    "DELEGATION_MAX_OUTPUT_CHARS": "5000",
+    "DELEGATION_WALL_CLOCK_S": "900",
+}
+IGNORE_ENTRIES = (
+    ".opencode-serve.pid",
+    ".agents/opencode/",
+    ".agents/discovery/",
+)
+IGNORE_MARKER = "# OpenCode delegation MCP"
+
+
+class SetupError(RuntimeError):
+    """An actionable setup failure."""
+
+
+def _platform(system: str | None = None) -> str:
+    return (system or sys.platform).lower()
+
+
+def venv_python_path(venv: Path, system: str | None = None) -> Path:
+    if _platform(system).startswith("win"):
+        return venv / "Scripts" / "python.exe"
+    return venv / "bin" / "python"
+
+
+def entrypoint_path(venv: Path, system: str | None = None) -> Path:
+    if _platform(system).startswith("win"):
+        return venv / "Scripts" / "agy-opencode-mcp.exe"
+    return venv / "bin" / "agy-opencode-mcp"
+
+
+def _backup_path(path: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = path.with_name(f"{path.name}.backup-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.backup-{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def install_mcp_config(
+    config_path: Path,
+    executable: Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """Merge the MCP server entry without disturbing other configured servers."""
+    config: dict[str, object] = {}
+    if config_path.exists():
+        try:
+            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SetupError(f"Cannot read valid JSON from {config_path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise SetupError(f"MCP configuration must be a JSON object: {config_path}")
+        config = loaded
+
+    servers = config.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise SetupError(f"mcpServers must be a JSON object: {config_path}")
+
+    entry = {
+        "command": str(executable.resolve()),
+        "args": [],
+        "env": dict(DEFAULT_ENV),
+    }
+    existing = servers.get(SERVER_NAME)
+    if existing == entry:
+        return f"MCP registration is already current: {config_path}"
+    if existing is not None and not force:
+        raise SetupError(
+            f"MCP server {SERVER_NAME!r} already exists in {config_path}. "
+            "Use --force to back it up and replace it."
+        )
+
+    action = "update" if existing is not None else "add"
+    if dry_run:
+        return f"Would {action} MCP registration: {config_path}"
+
+    if config_path.exists():
+        backup = _backup_path(config_path)
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(config_path, backup)
+        print(f"Backed up MCP configuration: {backup}")
+
+    servers[SERVER_NAME] = entry
+    config["mcpServers"] = servers
+    _atomic_write(config_path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+    return f"Registered MCP server: {config_path}"
+
+
+def _tree_files(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def install_plugin(
+    source: Path,
+    destination: Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """Install the plugin through a staging directory and retain any backup."""
+    required = (
+        source / "plugin.json",
+        source / "skills" / PLUGIN_NAME / "SKILL.md",
+    )
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise SetupError(f"Companion plugin is incomplete; missing: {', '.join(missing)}")
+
+    if destination.is_symlink():
+        raise SetupError(f"Refusing to replace a symlinked plugin directory: {destination}")
+    if destination.exists():
+        if not destination.is_dir():
+            raise SetupError(f"Plugin destination is not a directory: {destination}")
+        if _tree_files(source) == _tree_files(destination):
+            return f"Companion plugin is already current: {destination}"
+        if not force:
+            raise SetupError(
+                f"Plugin already exists with different content: {destination}. "
+                "Use --force to back it up and replace it."
+            )
+
+    if dry_run:
+        return f"Would install companion plugin: {destination}"
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging_parent = Path(
+        tempfile.mkdtemp(prefix=".opencode-delegation-", dir=str(destination.parent))
+    )
+    staging = staging_parent / PLUGIN_NAME
+    backup: Path | None = None
+    try:
+        shutil.copytree(source, staging)
+        if destination.exists():
+            backup = _backup_path(destination)
+            destination.rename(backup)
+        staging.rename(destination)
+    except Exception:
+        if backup is not None and backup.exists() and not destination.exists():
+            backup.rename(destination)
+        raise
+    finally:
+        shutil.rmtree(staging_parent, ignore_errors=True)
+
+    if backup is not None:
+        print(f"Backed up companion plugin: {backup}")
+    return f"Installed companion plugin: {destination}"
+
+
+def _git_root(target: Path) -> Path:
+    if not target.is_dir():
+        raise SetupError(f"Target repository directory does not exist: {target}")
+    result = subprocess.run(
+        ["git", "-C", str(target), "rev-parse", "--show-toplevel"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "not a Git work tree"
+        raise SetupError(f"Invalid target repository {target}: {detail}")
+    return Path(result.stdout.strip()).resolve()
+
+
+def update_target_gitignore(target: Path, *, dry_run: bool = False) -> str:
+    """Append missing audit entries to an explicitly selected Git work tree."""
+    root = _git_root(target.expanduser().resolve())
+    ignore_path = root / ".gitignore"
+    content = ignore_path.read_text(encoding="utf-8") if ignore_path.exists() else ""
+    lines = {line.strip() for line in content.splitlines()}
+    missing = [entry for entry in IGNORE_ENTRIES if entry not in lines]
+    if not missing:
+        return f"Target .gitignore is already current: {ignore_path}"
+    if dry_run:
+        return f"Would update target .gitignore: {ignore_path}"
+
+    newline = "\r\n" if "\r\n" in content else "\n"
+    updated = content
+    if updated and not updated.endswith(("\n", "\r")):
+        updated += newline
+    if IGNORE_MARKER not in lines:
+        updated += IGNORE_MARKER + newline
+    updated += newline.join(missing) + newline
+    _atomic_write(ignore_path, updated)
+    return f"Updated target .gitignore: {ignore_path}"
+
+
+def _run(command: Sequence[str]) -> None:
+    try:
+        subprocess.run(list(command), check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SetupError(f"Command failed: {' '.join(command)}: {exc}") from exc
+
+
+def ensure_git(*, install_prerequisites: bool, dry_run: bool) -> None:
+    if shutil.which("git"):
+        return
+
+    if not install_prerequisites:
+        raise SetupError(
+            "Git is not available on PATH. Install Git, or rerun the platform "
+            "launcher with --install-prerequisites."
+        )
+
+    if _platform().startswith("win"):
+        if not shutil.which("winget"):
+            raise SetupError("Git is missing and winget is unavailable. Install Git manually.")
+        command = [
+            "winget", "install", "--exact", "--id", "Git.Git", "--silent",
+            "--accept-package-agreements", "--accept-source-agreements",
+        ]
+    elif sys.platform == "darwin":
+        if not shutil.which("brew"):
+            raise SetupError("Git is missing and Homebrew is unavailable. Install Git manually.")
+        command = ["brew", "install", "git"]
+    else:
+        raise SetupError("Automatic Git installation is supported only on Windows and macOS.")
+
+    if dry_run:
+        print(f"Would install Git: {' '.join(command)}")
+        return
+    _run(command)
+    if not shutil.which("git"):
+        raise SetupError("Git was installed but is not on PATH. Restart the terminal and rerun setup.")
+
+
+def _venv_is_compatible(python: Path) -> bool:
+    if not python.is_file():
+        return False
+    result = subprocess.run(
+        [str(python), "-c", "import sys; print(sys.version_info >= (3, 11))"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "True"
+
+
+def prepare_venv(
+    *,
+    dev: bool,
+    recreate: bool,
+    dry_run: bool,
+) -> Path:
+    venv = REPO_ROOT / ".venv"
+    python = venv_python_path(venv)
+    executable = entrypoint_path(venv)
+
+    if venv.exists() and not venv.is_dir():
+        raise SetupError(f"Virtual environment path is not a directory: {venv}")
+    if venv.exists() and recreate:
+        if dry_run:
+            print(f"Would recreate virtual environment: {venv}")
+        else:
+            shutil.rmtree(venv)
+    elif venv.exists() and not _venv_is_compatible(python):
+        raise SetupError(
+            f"Existing virtual environment is missing or uses Python < 3.11: {venv}. "
+            "Use --recreate-venv to replace it."
+        )
+
+    if dry_run:
+        print(f"Would create or reuse virtual environment: {venv}")
+        print(f"Would install {REPO_ROOT} in editable mode (dev={dev})")
+        return executable
+
+    if not python.exists():
+        _run([sys.executable, "-m", "venv", str(venv)])
+    requirement = f"{REPO_ROOT}[dev]" if dev else str(REPO_ROOT)
+    _run([str(python), "-m", "pip", "install", "-e", requirement])
+    _run([str(python), "-c", "import agy_opencode_mcp"])
+    if not executable.is_file():
+        raise SetupError(f"Package installation did not create the expected entrypoint: {executable}")
+    print(f"Installed package and virtual environment: {venv}")
+    return executable
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dev", action="store_true", help="Install development dependencies")
+    parser.add_argument(
+        "--target-repo",
+        action="append",
+        default=[],
+        type=Path,
+        help="Add recommended .gitignore entries to this Git work tree; repeatable",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Show changes without writing files")
+    parser.add_argument(
+        "--force", action="store_true", help="Back up and replace an existing server/plugin installation"
+    )
+    parser.add_argument(
+        "--install-prerequisites",
+        action="store_true",
+        help="Allow installation of missing Git; launchers also handle missing Python",
+    )
+    parser.add_argument(
+        "--recreate-venv",
+        action="store_true",
+        help="Explicitly replace the repository .venv",
+    )
+    parser.add_argument("--config-path", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--plugin-dir", type=Path, help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if sys.version_info < (3, 11):
+        print("error: Python 3.11 or newer is required.", file=sys.stderr)
+        return 1
+
+    try:
+        ensure_git(
+            install_prerequisites=args.install_prerequisites,
+            dry_run=args.dry_run,
+        )
+        executable = prepare_venv(
+            dev=args.dev,
+            recreate=args.recreate_venv,
+            dry_run=args.dry_run,
+        )
+        config_path = (
+            args.config_path
+            or Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+        ).expanduser()
+        plugin_dir = (
+            args.plugin_dir
+            or Path.home() / ".gemini" / "config" / "plugins" / PLUGIN_NAME
+        ).expanduser()
+        print(
+            install_mcp_config(
+                config_path,
+                executable,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+        )
+        print(
+            install_plugin(
+                PLUGIN_SOURCE,
+                plugin_dir,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+        )
+        for target in args.target_repo:
+            print(update_target_gitignore(target, dry_run=args.dry_run))
+    except SetupError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    print("\nDry run complete; no setup files were changed." if args.dry_run else "\nSetup complete.")
+    print(f"MCP entrypoint: {executable}")
+    print(f"MCP configuration: {config_path}")
+    print(f"Companion plugin: {plugin_dir}")
+    if not args.dry_run:
+        print("Restart Antigravity to load the MCP server and companion plugin.")
+    print("OpenCode CLI installation and provider authentication remain a separate prerequisite.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
