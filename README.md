@@ -30,6 +30,7 @@ Setup in **token_usage_comparison** is used to test token usage. Antigravity was
 | **OpenCode Worker Cost** | `N/A` | **`$0.00`** | Free tier |
 | **Wall-Clock Duration** | `~1m 16s` | `~2m 04s` | `+48s` |
 
+- **Host token savings at $0 worker cost:** Delegation cut AGY output tokens by 68.8%, uncached total by 33.7%, and total tokens including cache reads by 51.2% while incurring $0.00 on the OpenCode worker using Deepseek V4.1 Flasf Free (other models may incur cost).
 - **Latency trade-off:** Delegation added ~48s of end-to-end latency (`~1m 16s` vs. `~2m 04s`) from MCP dispatch and subagent reasoning, making it best suited for multi-file implementations, refactors, and iterative test-fix loops.
 - **Caveat:** same experiment is done on one-line changes, it shows ~10-20% token usage increase when forced to delegate, due to passing context and receiving results from the MCP Server.
 
