@@ -1,8 +1,20 @@
 ---
-description: Guardrail requiring target workspaces to be Git repositories before using OpenCode delegation skills or tools.
+description: Delegation trigger and Git repository guardrail for using OpenCode delegation skills and MCP tools.
 ---
 
-# OpenCode Delegation Git Repository Guardrail
+# OpenCode Delegation Trigger & Git Repository Guardrail
+
+## When to Delegate
+
+Read and follow the `opencode-delegation` skill and prefer `delegate_build` / `delegate_discover` (`agy-opencode-delegation` MCP) over direct inline edits whenever a task:
+- Touches multiple files.
+- Requires creating new coding script(s) or document(s).
+- Implements a new feature, mechanical refactor, or adds/fixes tests (especially test-fix loops).
+- Requires multi-file codebase discovery or tracing call sites across modules (`delegate_discover`).
+
+Edit directly only for single-file surgical fixes, trivial config tweaks, or when the user explicitly asks to edit inline.
+
+## Git Repository Guardrail
 
 Before delegating work with the `opencode-delegation` skill or calling `agy-opencode-delegation-mcp` tools (`delegate_build`, `delegate_discover`, `opencode_server_control`) for a workspace or `directory`:
 

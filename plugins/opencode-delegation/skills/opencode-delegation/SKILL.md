@@ -1,6 +1,6 @@
 ---
 name: opencode-delegation
-description: Thin delegation judgment skill for working with the agy-opencode-delegation-mcp server, including default model selection (opencode/deepseek-v4.1-flash-free) and rate-limit fallback.
+description: Use for multi-line code changes, feature implementation, refactors, adding or fixing tests, test-fix loops, creating script(s) or documentation(s), and multi-file codebase discovery via agy-opencode-delegation-mcp (default model opencode/deepseek-v4.1-flash-free with rate-limit fallback).
 ---
 
 # OpenCode Delegation Discipline
@@ -9,9 +9,9 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 
 ## When to Delegate vs. Edit Directly
 
-- **Delegate (`delegate_build`)**: multi-line edits, test-fix loops, mechanical refactors across files, or tasks requiring iterative test runs.
+- **Delegate (`delegate_build`)**: multi-line edits, test-fix loops, mechanical refactors across files, creating script(s) or documentation(s) or tasks requiring iterative test runs.
 - **Delegate (`delegate_discover`)**: read-only architectural exploration, tracing call sites across modules, or auditing code before writing a build work order.
-- **Edit directly**: single-line surgical fixes or explicit user requests to edit inline.
+- **Edit directly**: single-file surgical fixes or explicit user requests to edit inline.
 
 ## Writing Effective Work Orders
 
