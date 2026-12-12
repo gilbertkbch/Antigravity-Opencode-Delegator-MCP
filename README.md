@@ -1,8 +1,26 @@
-# AGY-OpenCode Delegation MCP (`agy-opencode-delegation-mcp`)
+<div align="center">
 
-A Python stdio MCP server for Google Antigravity that delegates coding and codebase exploration to persistent OpenCode subagents with enforced git scope boundaries, live streaming token governance, independent verification, and automatic markdown archival. Best for saving AGY tokens in multi-file implementations, refactors, and iterative test-fix loops. For small changes, delegation is not recommended.
+<h1>🌉 AGY-OpenCode Delegation MCP</h1>
+<h2>AGY command: /opencode-delegate</h2>
 
-DISCLAIMER: this project is coded with AI-assistance, with human reviewed code, test results and document output. This codebase is a by-product for my game development project. Not extensively tested in macOS and Linux.
+<h3><em>Cut Antigravity Tokens Usage by Deletegting to Free Opencode Executor &amp; Executor Scope + Token Governance</em></h3>
+
+<p>
+  <img src="https://img.shields.io/badge/HOST-GOOGLE%20ANTIGRAVITY-8E24AA?style=for-the-badge&logo=googlegemini&logoColor=white" alt="Host: Google Antigravity" />
+  <img src="https://img.shields.io/badge/WORKER-DEEPSEEK%20V4.1%20FLASH%20FREE-4E6EF2?style=for-the-badge" alt="Worker: DeepSeek V4.1 Flash Free" />
+  <img src="https://img.shields.io/badge/GOVERNANCE-GIT%20SCOPE%20GUARD%20%E2%80%A2%20TOKEN%20GUARD-00C853?style=for-the-badge" alt="Governance: Git Scope Guard and Token Guard" />
+  <br />
+  <img src="https://img.shields.io/badge/PROTOCOL-MCP%20STDIO-0066CC?style=for-the-badge&logo=python&logoColor=white" alt="Protocol: https://py.sdk.modelcontextprotocol.io/" />
+  <img src="https://img.shields.io/badge/PYTHON-3.11%2B-FFC107?style=for-the-badge" alt="Python 3.11+" />
+</p>
+
+</div>
+
+<br />
+
+| Built-in Scope Guard & Verification | Opencode Free Executor Tier | Autonomous Daemon & Archival |
+| :---: | :---: | :---: |
+| Enforces strict git `target_files` boundaries, read-only discovery, and automated test verification before returning | Defaults to `opencode/deepseek-v4.1-flash-free` [`$0.00` cost], cutting total AGY tokens usage | `opencode serve` on an ephemeral port with in-memory auth, streams via `TokenGuard`, and archives to `.agents/opencode` |
 
 ---
 
