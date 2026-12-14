@@ -41,6 +41,7 @@ def test_mcp_config_preserves_existing_settings_and_is_idempotent(tmp_path: Path
     entry = configured["mcpServers"][setup.SERVER_NAME]
     assert entry["command"] == str(executable.resolve())
     assert entry["env"] == setup.DEFAULT_ENV
+    assert entry["timeoutSeconds"] == setup.DEFAULT_TIMEOUT_SECONDS
     assert len(list(tmp_path.glob("mcp_config.json.backup-*"))) == 1
 
     result = setup.install_mcp_config(config_path, executable)

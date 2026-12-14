@@ -104,6 +104,32 @@ async def test_token_guard_suppresses_tool_dumps_caps_and_throttles_progress() -
 
 
 @pytest.mark.asyncio
+async def test_token_guard_handles_v25_execution_failed_and_interrupted() -> None:
+    guard_fail = TokenGuard(session_id="ses_v25")
+    await guard_fail.feed_event(
+        {
+            "type": "session.execution.failed",
+            "data": {
+                "sessionID": "ses_v25",
+                "error": {"type": "RateLimitError", "message": "Too many requests", "status": 429},
+            },
+        }
+    )
+    assert guard_fail.is_idle
+    assert guard_fail.error_message == "HTTP 429: Too many requests"
+
+    guard_int = TokenGuard(session_id="ses_v25")
+    await guard_int.feed_event(
+        {
+            "type": "session.execution.interrupted",
+            "data": {"sessionID": "ses_v25"},
+        }
+    )
+    assert guard_int.is_idle
+    assert guard_int.is_interrupted
+
+
+@pytest.mark.asyncio
 async def test_verification_runner_executes_and_handles_timeout(tmp_path: Path) -> None:
     ok = await run_verification(tmp_path, "python -c \"print('3 passed')\"", timeout_s=10)
     assert ok.exit_code == 0

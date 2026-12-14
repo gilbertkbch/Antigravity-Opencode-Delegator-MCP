@@ -126,7 +126,7 @@ class DaemonManager:
     """Owns the `opencode serve` process, port-0 discovery, password capture, and health checks."""
 
     MAX_RESTARTS = 3
-    HEALTH_PROBE_TIMEOUT_S = 1.5
+    HEALTH_PROBE_TIMEOUT_S = 5.0
     READY_CUTOFF_S = 15.0
 
     def __init__(
@@ -175,7 +175,12 @@ class DaemonManager:
     def _is_process_alive(self) -> bool:
         return self._process is not None and self._process.poll() is None
 
-    async def ensure_running(self, directory: Path | None = None) -> DaemonInfo:
+    async def ensure_running(
+        self,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = True,
+    ) -> DaemonInfo:
         """Ensure a healthy daemon is running for `directory`, spawning or restarting if needed."""
         target_cwd = (directory or self.config.default_directory).resolve()
 
@@ -188,7 +193,7 @@ class DaemonManager:
                             "OPENCODE_AUTO_SERVE is disabled and the running daemon serves a different "
                             "directory; use restart() to start it explicitly."
                         )
-                    if await self._probe_health():
+                    if not verify_health or await self._probe_health():
                         self._state = DaemonState.READY
                         return self.info()
                 raise DaemonStartupError(
@@ -199,7 +204,7 @@ class DaemonManager:
             if self._is_process_alive() and self._port is not None and self.credentials.is_set:
                 if self._cwd is not None and self._cwd != target_cwd:
                     await self._stop_locked()
-                elif await self._probe_health():
+                elif not verify_health or await self._probe_health():
                     self._state = DaemonState.READY
                     return self.info()
                 else:

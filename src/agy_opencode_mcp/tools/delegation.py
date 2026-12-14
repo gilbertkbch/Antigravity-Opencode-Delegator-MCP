@@ -254,6 +254,9 @@ class DelegationService:
                 elif not turn.scope.passed:
                     status = "scope_violation"
                     ver_result = VerificationResult(command=order.verification.command, skipped=True)
+                elif turn.guard.is_interrupted:
+                    status = "aborted"
+                    ver_result = VerificationResult(command=order.verification.command, skipped=True)
                 elif turn.guard.error_message and not turn.scope.files_changed:
                     status = "failed"
                     ver_result = VerificationResult(command=order.verification.command, skipped=True)
@@ -388,6 +391,8 @@ class DelegationService:
                     status: Literal["completed", "failed", "scope_violation", "timeout", "aborted"] = "timeout"
                 elif not turn.scope.passed:
                     status = "scope_violation"
+                elif turn.guard.is_interrupted:
+                    status = "aborted"
                 elif turn.guard.error_message:
                     status = "failed"
                 else:
@@ -539,6 +544,8 @@ class DelegationService:
             )
         if status == "timeout":
             return f"Turn timed out after {wall_clock_s}s and was aborted.\n\n"
+        if status == "aborted":
+            return "Turn was interrupted/aborted.\n\n"
         return ""
 
     def _finalize_summary(
@@ -794,7 +801,12 @@ class DelegationService:
             return True
 
         try:
-            session_meta = await self.client.get_session(session_id, directory=repo_root)
+            session_meta = await self.client.get_session(
+                session_id,
+                directory=repo_root,
+                verify_health=False,
+                retry_on_disconnect=False,
+            )
         except OpenCodeHTTPError as exc:
             if exc.status_code >= 500:
                 guard.record_error(f"OpenCode daemon session check failed ({exc.status_code}): {exc.message}")
@@ -808,7 +820,12 @@ class DelegationService:
                 return True
 
         try:
-            messages = await self.client.get_messages(session_id, directory=repo_root)
+            messages = await self.client.get_messages(
+                session_id,
+                directory=repo_root,
+                verify_health=False,
+                retry_on_disconnect=False,
+            )
         except OpenCodeHTTPError as exc:
             if exc.status_code >= 500:
                 guard.record_error(f"OpenCode message poll failed ({exc.status_code}): {exc.message}")

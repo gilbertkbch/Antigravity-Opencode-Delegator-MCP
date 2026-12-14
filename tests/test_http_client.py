@@ -21,7 +21,7 @@ def _make_ready_daemon(tmp_path: Path) -> DaemonManager:
     mgr = DaemonManager(cfg, creds)
     mgr._port = 55555
 
-    async def noop_ensure(directory: Path | None = None) -> DaemonInfo:
+    async def noop_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
         return DaemonInfo("ready", 123, 55555, "127.0.0.1", str(tmp_path), 1.0, 0, "2.5.0")
 
     async def noop_restart(directory: Path | None = None) -> DaemonInfo:
@@ -188,4 +188,75 @@ async def test_http_client_send_prompt_not_capped_at_60s(tmp_path: Path) -> None
     assert recorded_timeouts[0]["read"] is None
     assert recorded_timeouts[1]["connect"] == 5.0
     assert recorded_timeouts[1]["read"] == 900.0
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_abort_session_uses_interrupt_then_falls_back_to_abort(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    ensure_flags: list[bool] = []
+
+    async def tracked_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
+        ensure_flags.append(verify_health)
+        return DaemonInfo("ready", 123, 55555, "127.0.0.1", str(tmp_path), 1.0, 0, "2.5.0")
+
+    mgr.ensure_running = tracked_ensure  # type: ignore[method-assign]
+    paths: list[str] = []
+
+    def handler_v25(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/api/session/ses_1/interrupt":
+            return httpx.Response(200, json={"interrupted": True})
+        return httpx.Response(404)
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler_v25))
+    assert await client.abort_session("ses_1", directory=tmp_path) is True
+    assert paths == ["/api/session/ses_1/interrupt"]
+    assert ensure_flags == [False]
+    await client.close()
+
+    # Older OpenCode server returning 404 on /interrupt falls back to /abort.
+    paths_legacy: list[str] = []
+
+    def handler_legacy(request: httpx.Request) -> httpx.Response:
+        paths_legacy.append(request.url.path)
+        if request.url.path == "/api/session/ses_2/interrupt":
+            return httpx.Response(404, json={"message": "Not found"})
+        if request.url.path == "/api/session/ses_2/abort":
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    client_legacy = OpenCodeClient(mgr, transport=httpx.MockTransport(handler_legacy))
+    assert await client_legacy.abort_session("ses_2", directory=tmp_path) is True
+    assert paths_legacy == ["/api/session/ses_2/interrupt", "/api/session/ses_2/abort"]
+    await client_legacy.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_get_session_no_verify_health_and_no_restart_on_disconnect(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    ensure_flags: list[bool] = []
+    restarts = 0
+
+    async def tracked_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
+        ensure_flags.append(verify_health)
+        return DaemonInfo("ready", 123, 55555, "127.0.0.1", str(tmp_path), 1.0, 0, "2.5.0")
+
+    async def tracked_restart(directory: Path | None = None) -> DaemonInfo:
+        nonlocal restarts
+        restarts += 1
+        return DaemonInfo("ready", 124, 55555, "127.0.0.1", str(tmp_path), 0.1, restarts, "2.5.0")
+
+    mgr.ensure_running = tracked_ensure  # type: ignore[method-assign]
+    mgr.restart = tracked_restart  # type: ignore[method-assign]
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("busy", request=request)
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(failing_handler))
+    with pytest.raises(OpenCodeHTTPError) as exc_info:
+        await client.get_session("ses_1", directory=tmp_path, verify_health=False, retry_on_disconnect=False)
+    assert exc_info.value.status_code == 503
+    assert ensure_flags == [False]
+    assert restarts == 0
     await client.close()

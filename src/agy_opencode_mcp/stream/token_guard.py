@@ -52,6 +52,25 @@ def _format_tool_breadcrumb(tool_name: str, args: dict[str, Any] | None) -> str:
     return f"-> [{tool_name}] {target}".strip()
 
 
+def _extract_sse_error(data: dict[str, Any]) -> str:
+    """Extract a readable error message from `session.error` or `session.execution.failed`."""
+    err = data.get("error")
+    if isinstance(err, dict):
+        nested = err.get("data") if isinstance(err.get("data"), dict) else {}
+        msg = nested.get("message") or err.get("message") or err.get("type") or err.get("name") or str(err)
+        msg_str = str(msg).strip() or "OpenCode session error"
+        status = err.get("status")
+        if isinstance(status, int) and str(status) not in msg_str:
+            return f"HTTP {status}: {msg_str}"
+        return msg_str
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    msg = data.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return msg.strip()
+    return "OpenCode session error"
+
+
 @dataclass(slots=True)
 class TokenGuard:
     """Processes OpenCode SSE events live, suppresses tool noise, and caps final summaries."""
@@ -70,12 +89,18 @@ class TokenGuard:
     _last_event_at: float = field(default_factory=time.monotonic)
     _progress_counter: float = 0.0
     _is_idle: bool = False
+    _interrupted: bool = False
     _error_message: str | None = None
 
     @property
     def is_idle(self) -> bool:
         """Whether the stream observed turn completion/idle for `session_id`."""
         return self._is_idle
+
+    @property
+    def is_interrupted(self) -> bool:
+        """Whether the stream observed an explicit execution interruption."""
+        return self._interrupted
 
     @property
     def error_message(self) -> str | None:
@@ -129,9 +154,13 @@ class TokenGuard:
                 self._is_idle = True
                 return
 
-        if evt_type == "session.error":
-            err = data.get("error") or data.get("message") or "OpenCode session error"
-            self._error_message = sanitize_text(str(err), self.extra_secrets)
+        if evt_type in {"session.error", "session.execution.failed"}:
+            self._error_message = sanitize_text(_extract_sse_error(data), self.extra_secrets)
+            self._is_idle = True
+            return
+
+        if evt_type == "session.execution.interrupted":
+            self._interrupted = True
             self._is_idle = True
             return
 

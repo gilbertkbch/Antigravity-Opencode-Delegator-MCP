@@ -175,6 +175,48 @@ async def test_ensure_running_respects_disabled_auto_serve_but_restart_starts(
 
 
 @pytest.mark.asyncio
+async def test_ensure_running_verify_health_false_does_not_probe_or_kill_busy_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert DaemonManager.HEALTH_PROBE_TIMEOUT_S == 5.0
+    cfg = ServerConfig.from_env(tmp_path)
+    monkeypatch.setattr("agy_opencode_mcp.daemon.manager.resolve_opencode_binary", lambda _: "opencode")
+
+    fake_proc = _FakeProcess(
+        pid=24681,
+        stdout_lines=[
+            "server listening on http://127.0.0.1:54325\n",
+            "server password ephem_tok_busy\n",
+        ],
+    )
+    mgr = DaemonManager(cfg, spawn_fn=lambda cmd, **kwargs: fake_proc)
+
+    probe_calls = 0
+    probe_result = True
+
+    async def tracked_probe() -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return probe_result
+
+    monkeypatch.setattr(mgr, "_probe_health", tracked_probe)
+
+    info = await mgr.ensure_running(tmp_path)
+    assert info.state == "ready"
+    initial_probes = probe_calls
+
+    # Simulate a busy daemon that would fail /api/info health probe; verify_health=False must not probe or kill it.
+    probe_result = False
+    info_busy = await mgr.ensure_running(tmp_path, verify_health=False)
+    assert info_busy.state == "ready"
+    assert info_busy.pid == 24681
+    assert probe_calls == initial_probes
+    assert not fake_proc.terminated
+
+    await mgr.stop()
+
+
+@pytest.mark.asyncio
 async def test_daemon_manager_retries_and_raises_on_persistent_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = ServerConfig.from_env(tmp_path)
     monkeypatch.setattr("agy_opencode_mcp.daemon.manager.resolve_opencode_binary", lambda _: "opencode")

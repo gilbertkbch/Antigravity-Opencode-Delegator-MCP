@@ -142,7 +142,7 @@ def _wire_service(tmp_path: Path) -> tuple[DelegationService, _FakeOpenCodeBacke
     daemon = DaemonManager(cfg, creds)
     daemon._port = 51234
 
-    async def fake_ensure(directory: Path | None = None) -> DaemonInfo:
+    async def fake_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
         return DaemonInfo("ready", 111, 51234, "127.0.0.1", str(tmp_path), 1.0, 0, "2.5.0")
 
     daemon.ensure_running = fake_ensure  # type: ignore[method-assign]
@@ -539,10 +539,21 @@ async def test_quiet_sse_emits_heartbeat_and_respects_fallback_poll_interval(tmp
     message_get_count = 0
     orig_get_messages = svc.client.get_messages
 
-    async def counted_get_messages(session_id: str, directory: Path | None = None) -> list[dict[str, Any]]:
+    async def counted_get_messages(
+        session_id: str,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = True,
+        retry_on_disconnect: bool = True,
+    ) -> list[dict[str, Any]]:
         nonlocal message_get_count
         message_get_count += 1
-        return await orig_get_messages(session_id, directory=directory)
+        return await orig_get_messages(
+            session_id,
+            directory=directory,
+            verify_health=verify_health,
+            retry_on_disconnect=retry_on_disconnect,
+        )
 
     svc.client.get_messages = counted_get_messages  # type: ignore[method-assign]
 
@@ -592,8 +603,19 @@ async def test_fallback_poll_detects_session_error_and_dead_daemon(tmp_path: Pat
 
     orig_get_session = svc.client.get_session
 
-    async def errored_get_session(session_id: str, directory: Path | None = None) -> dict[str, Any]:
-        meta = await orig_get_session(session_id, directory=directory)
+    async def errored_get_session(
+        session_id: str,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = True,
+        retry_on_disconnect: bool = True,
+    ) -> dict[str, Any]:
+        meta = await orig_get_session(
+            session_id,
+            directory=directory,
+            verify_health=verify_health,
+            retry_on_disconnect=retry_on_disconnect,
+        )
         meta["status"] = {"type": "error", "message": "Out of tokens for deepseek-v4.1-flash-free"}
         return meta
 
@@ -632,3 +654,48 @@ async def test_fallback_poll_detects_session_error_and_dead_daemon(tmp_path: Pat
     assert "exited unexpectedly" in res_dead.summary
     await svc.client.close()
     await svc2.client.close()
+
+
+@pytest.mark.asyncio
+async def test_v25_execution_failed_and_interrupted_sse_statuses(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    svc, backend = _wire_service(tmp_path)
+    backend.mode = "noop"
+
+    async def failed_stream(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {
+            "type": "session.execution.failed",
+            "data": {
+                "sessionID": "ses_12345678",
+                "error": {"type": "RateLimitError", "message": "Rate limit hit", "status": 429},
+            },
+        }
+
+    svc.client.stream_events = failed_stream  # type: ignore[method-assign]
+    res_fail, is_err_fail = await svc.delegate_discover(
+        objective="Discover module layout when v2.5 execution fails with 429.",
+        read_only=["app.py"],
+        directory=str(tmp_path),
+    )
+    assert is_err_fail
+    assert res_fail.status == "failed"
+    assert "HTTP 429: Rate limit hit" in res_fail.summary
+    assert "Model fallback required" in res_fail.summary
+
+    async def interrupted_stream(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {"type": "session.execution.interrupted", "data": {"sessionID": "ses_12345678"}}
+
+    svc.client.stream_events = interrupted_stream  # type: ignore[method-assign]
+    res_int, is_err_int = await svc.delegate_build(
+        objective="Update VALUE in app.py while externally interrupted.",
+        target_files=TargetFiles(modify=["app.py"]),
+        verification=VerificationSpec(command="python test_app.py"),
+        directory=str(tmp_path),
+    )
+    assert is_err_int
+    assert res_int.status == "aborted"
+    assert res_int.verification_results.skipped is True
+    assert res_int.summary.startswith("Turn was interrupted/aborted.")
+    await svc.client.close()

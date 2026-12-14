@@ -45,6 +45,31 @@ def test_uninstall_mcp_config_removes_entry_and_preserves_everything_else(tmp_pa
     assert json.loads(backups[0].read_text(encoding="utf-8")) == original
 
 
+def test_uninstall_mcp_config_reverts_timeout_seconds_and_preserves_other_servers(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "mcp_config.json"
+    original = {
+        "mcpServers": {
+            "another-server": {"command": "other", "args": [], "timeoutSeconds": 600},
+            uninstall.SERVER_NAME: {
+                "command": "server",
+                "args": [],
+                "env": {"DELEGATION_WALL_CLOCK_S": "900"},
+                "timeoutSeconds": -1,
+            },
+        },
+    }
+    _write_config(config_path, original)
+
+    result = uninstall.uninstall_mcp_config(config_path)
+    configured = json.loads(config_path.read_text(encoding="utf-8"))
+
+    assert "Removed MCP registration" in result
+    assert uninstall.SERVER_NAME not in configured["mcpServers"]
+    assert configured["mcpServers"]["another-server"]["timeoutSeconds"] == 600
+
+
 def test_uninstall_mcp_config_is_idempotent_after_removal(tmp_path: Path) -> None:
     config_path = tmp_path / "mcp_config.json"
     _write_config(config_path, {"mcpServers": {uninstall.SERVER_NAME: {"command": "x"}}})

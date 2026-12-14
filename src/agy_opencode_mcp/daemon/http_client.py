@@ -56,8 +56,12 @@ class OpenCodeClient:
         json_body: dict[str, Any] | None = None,
         timeout: float | httpx.Timeout | None = None,
         retry_on_disconnect: bool = True,
+        verify_health: bool = True,
     ) -> Any:
-        await self.daemon.ensure_running(directory)
+        if verify_health:
+            await self.daemon.ensure_running(directory)
+        else:
+            await self.daemon.ensure_running(directory, verify_health=False)
         attempts = 2 if retry_on_disconnect else 1
 
         for attempt in range(attempts):
@@ -151,13 +155,39 @@ class OpenCodeClient:
             raise OpenCodeHTTPError(502, f"Unexpected /api/session response: {payload!r}")
         return data
 
-    async def get_session(self, session_id: str, directory: Path | None = None) -> dict[str, Any]:
-        payload = await self._request("GET", f"/api/session/{session_id}", directory=directory)
+    async def get_session(
+        self,
+        session_id: str,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = True,
+        retry_on_disconnect: bool = True,
+    ) -> dict[str, Any]:
+        payload = await self._request(
+            "GET",
+            f"/api/session/{session_id}",
+            directory=directory,
+            verify_health=verify_health,
+            retry_on_disconnect=retry_on_disconnect,
+        )
         data = self._unwrap_data(payload)
         return data if isinstance(data, dict) else {}
 
-    async def get_messages(self, session_id: str, directory: Path | None = None) -> list[dict[str, Any]]:
-        payload = await self._request("GET", f"/api/session/{session_id}/message", directory=directory)
+    async def get_messages(
+        self,
+        session_id: str,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = True,
+        retry_on_disconnect: bool = True,
+    ) -> list[dict[str, Any]]:
+        payload = await self._request(
+            "GET",
+            f"/api/session/{session_id}/message",
+            directory=directory,
+            verify_health=verify_health,
+            retry_on_disconnect=retry_on_disconnect,
+        )
         data = self._unwrap_data(payload)
         return data if isinstance(data, list) else []
 
@@ -218,12 +248,29 @@ class OpenCodeClient:
         return data if isinstance(data, dict) else {}
 
     async def abort_session(self, session_id: str, directory: Path | None = None) -> bool:
+        try:
+            payload = await self._request(
+                "POST",
+                f"/api/session/{session_id}/interrupt",
+                directory=directory,
+                json_body=None,
+                retry_on_disconnect=False,
+                verify_health=False,
+            )
+            data = self._unwrap_data(payload)
+            if isinstance(data, dict) and isinstance(data.get("interrupted"), bool):
+                return data["interrupted"]
+            return True
+        except OpenCodeHTTPError as exc:
+            if exc.status_code != 404:
+                raise
         await self._request(
             "POST",
             f"/api/session/{session_id}/abort",
             directory=directory,
             json_body={},
             retry_on_disconnect=False,
+            verify_health=False,
         )
         return True
 

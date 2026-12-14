@@ -29,6 +29,7 @@ DEFAULT_ENV = {
     "DELEGATION_MAX_OUTPUT_CHARS": "5000",
     "DELEGATION_WALL_CLOCK_S": "900",
 }
+DEFAULT_TIMEOUT_SECONDS = -1
 IGNORE_ENTRIES = (
     ".opencode-serve.pid",
     ".agents/opencode/",
@@ -112,6 +113,7 @@ def install_mcp_config(
         "command": str(executable.resolve()),
         "args": [],
         "env": dict(DEFAULT_ENV),
+        "timeoutSeconds": DEFAULT_TIMEOUT_SECONDS,
     }
     existing = servers.get(SERVER_NAME)
     if existing == entry:
