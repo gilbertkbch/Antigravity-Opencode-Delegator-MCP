@@ -70,6 +70,36 @@ def test_uninstall_mcp_config_reverts_timeout_seconds_and_preserves_other_server
     assert configured["mcpServers"]["another-server"]["timeoutSeconds"] == 600
 
 
+@pytest.mark.parametrize("timeout_seconds", [3600, -1, 1800])
+def test_uninstall_reverts_setup_installed_timeout_seconds(
+    tmp_path: Path, timeout_seconds: int
+) -> None:
+    setup_spec = importlib.util.spec_from_file_location("agy_setup_rt", ROOT / "scripts" / "setup.py")
+    assert setup_spec is not None and setup_spec.loader is not None
+    setup_mod = importlib.util.module_from_spec(setup_spec)
+    setup_spec.loader.exec_module(setup_mod)
+
+    config_path = tmp_path / "mcp_config.json"
+    _write_config(
+        config_path,
+        {"mcpServers": {"other-server": {"command": "other", "args": [], "timeoutSeconds": 600}}},
+    )
+    executable = tmp_path / ".venv" / "bin" / "agy-opencode-mcp"
+
+    setup_mod.install_mcp_config(config_path, executable, timeout_seconds=timeout_seconds)
+    installed = json.loads(config_path.read_text(encoding="utf-8"))
+    assert installed["mcpServers"][uninstall.SERVER_NAME]["timeoutSeconds"] == timeout_seconds
+
+    uninstall.uninstall_mcp_config(config_path)
+    reverted = json.loads(config_path.read_text(encoding="utf-8"))
+    assert uninstall.SERVER_NAME not in reverted["mcpServers"]
+    assert reverted["mcpServers"]["other-server"] == {
+        "command": "other",
+        "args": [],
+        "timeoutSeconds": 600,
+    }
+
+
 def test_uninstall_mcp_config_is_idempotent_after_removal(tmp_path: Path) -> None:
     config_path = tmp_path / "mcp_config.json"
     _write_config(config_path, {"mcpServers": {uninstall.SERVER_NAME: {"command": "x"}}})

@@ -209,9 +209,15 @@ def test_main_defaults_to_gemini_config_dir(
     recorded: dict[str, Path] = {}
 
     def fake_install_mcp_config(
-        config_path: Path, executable: Path, *, force: bool = False, dry_run: bool = False
+        config_path: Path,
+        executable: Path,
+        *,
+        timeout_seconds: int = setup.DEFAULT_TIMEOUT_SECONDS,
+        force: bool = False,
+        dry_run: bool = False,
     ) -> str:
         recorded["config_path"] = config_path
+        recorded["timeout_seconds"] = timeout_seconds  # type: ignore[assignment]
         return "dry-run"
 
     def fake_install_plugin(
@@ -226,6 +232,7 @@ def test_main_defaults_to_gemini_config_dir(
     result = setup.main(["--dry-run"])
     assert result == 0
     assert recorded["config_path"] == fake_home / ".gemini" / "config" / "mcp_config.json"
+    assert recorded["timeout_seconds"] == 3600
     assert recorded["plugin_dir"] == fake_home / ".gemini" / "config" / "plugins" / setup.PLUGIN_NAME
 
 
@@ -302,4 +309,33 @@ def test_plugin_install_reports_backup_lock_cleanly(
     with pytest.raises(setup.SetupError, match="Could not back up existing plugin directory"):
         setup.install_plugin(setup.PLUGIN_SOURCE, destination, force=True)
     assert (destination / "plugin.json").read_text(encoding="utf-8") == "locally changed"
+
+
+def test_timeout_seconds_cli_default_custom_and_no_timeout(tmp_path: Path) -> None:
+    assert setup.DEFAULT_TIMEOUT_SECONDS == 3600
+    parser = setup.build_parser()
+    assert parser.parse_args([]).timeout_seconds == 3600
+    assert parser.parse_args(["--timeout-seconds", "-1"]).timeout_seconds == -1
+    assert parser.parse_args(["--timeout-seconds=-1"]).timeout_seconds == -1
+    assert parser.parse_args(["--timeout-seconds", "1200"]).timeout_seconds == 1200
+
+    for bad in ("0", "-2", "abc"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--timeout-seconds", bad])
+
+    config_path = tmp_path / "mcp_config.json"
+    executable = tmp_path / ".venv" / "bin" / "agy-opencode-mcp"
+
+    setup.install_mcp_config(config_path, executable, timeout_seconds=1200)
+    assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"][setup.SERVER_NAME][
+        "timeoutSeconds"
+    ] == 1200
+
+    setup.install_mcp_config(config_path, executable, timeout_seconds=-1, force=True)
+    assert json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"][setup.SERVER_NAME][
+        "timeoutSeconds"
+    ] == -1
+
+    with pytest.raises(setup.SetupError, match="timeout-seconds"):
+        setup.install_mcp_config(config_path, executable, timeout_seconds=0, force=True)
 

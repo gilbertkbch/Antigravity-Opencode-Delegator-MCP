@@ -29,7 +29,7 @@ DEFAULT_ENV = {
     "DELEGATION_MAX_OUTPUT_CHARS": "5000",
     "DELEGATION_WALL_CLOCK_S": "900",
 }
-DEFAULT_TIMEOUT_SECONDS = -1
+DEFAULT_TIMEOUT_SECONDS = 3600
 IGNORE_ENTRIES = (
     ".opencode-serve.pid",
     ".agents/opencode/",
@@ -83,14 +83,36 @@ def _atomic_write(path: Path, content: str) -> None:
             temporary.unlink()
 
 
+def _validate_timeout_seconds(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or (value != -1 and value < 1):
+        raise SetupError("--timeout-seconds must be a positive integer (seconds) or -1 for no timeout.")
+    return value
+
+
+def _parse_timeout_seconds(raw: str) -> int:
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "--timeout-seconds must be a positive integer (seconds) or -1 for no timeout"
+        ) from exc
+    if parsed != -1 and parsed < 1:
+        raise argparse.ArgumentTypeError(
+            "--timeout-seconds must be a positive integer (seconds) or -1 for no timeout"
+        )
+    return parsed
+
+
 def install_mcp_config(
     config_path: Path,
     executable: Path,
     *,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     force: bool = False,
     dry_run: bool = False,
 ) -> str:
     """Merge the MCP server entry without disturbing other configured servers."""
+    effective_timeout = _validate_timeout_seconds(timeout_seconds)
     config: dict[str, object] = {}
     if config_path.exists():
         try:
@@ -113,7 +135,7 @@ def install_mcp_config(
         "command": str(executable.resolve()),
         "args": [],
         "env": dict(DEFAULT_ENV),
-        "timeoutSeconds": DEFAULT_TIMEOUT_SECONDS,
+        "timeoutSeconds": effective_timeout,
     }
     existing = servers.get(SERVER_NAME)
     if existing == entry:
@@ -385,6 +407,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly replace the repository .venv",
     )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=_parse_timeout_seconds,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=(
+            "Antigravity MCP tool-call timeoutSeconds in mcp_config.json "
+            f"('-1' for no timeout; default: {DEFAULT_TIMEOUT_SECONDS})"
+        ),
+    )
     parser.add_argument("--config-path", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--plugin-dir", type=Path, help=argparse.SUPPRESS)
     return parser
@@ -418,6 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             install_mcp_config(
                 config_path,
                 executable,
+                timeout_seconds=args.timeout_seconds,
                 force=args.force,
                 dry_run=args.dry_run,
             )
@@ -439,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("\nDry run complete; no setup files were changed." if args.dry_run else "\nSetup complete.")
     print(f"MCP entrypoint: {executable}")
     print(f"MCP configuration: {config_path}")
+    print(f"MCP timeoutSeconds: {args.timeout_seconds}")
     print(f"Companion plugin: {plugin_dir}")
     if not args.dry_run:
         print("Restart Antigravity to load the MCP server and companion plugin.")

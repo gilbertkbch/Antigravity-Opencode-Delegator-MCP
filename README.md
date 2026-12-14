@@ -155,6 +155,7 @@ Options:
 - `--target-repo /path/to/repo`: append recommended `.gitignore` entries to a Git repo (repeatable).
 - `--install-prerequisites`: install missing Git/Python via `winget` (Windows) or Homebrew (macOS).
 - `--recreate-venv`: replace an existing `.venv`.
+- `--timeout-seconds <seconds|-1>`: set Antigravity's MCP tool-call `timeoutSeconds` in `mcp_config.json` (default: `3600`; pass `-1` for no timeout).
 - `--force`: overwrite conflicting MCP config or plugin files (creates a backup).
 
 Example: `./setup.sh --dev --target-repo /path/to/target-repo`
@@ -179,7 +180,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 chmod +x uninstall.sh && ./uninstall.sh
 ```
 
-By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json`, deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, and preserve legacy delete Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved.
+By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json` (reverting its `timeoutSeconds` setting as well), deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, and deletes Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved.
 
 Options:
 - `--dry-run`: preview removals without writing files (no backups, deletions, or directory creation).
@@ -201,6 +202,7 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `delegate_discover` | Run isolated, read-only codebase exploration (enforces zero working-tree mutations). |
 | `opencode_list_models` | List available OpenCode models and providers. |
 | `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`. |
+| `opencode_reply_interaction` | Submit a user's reply (or cancellation) to a pending OpenCode `permission` or `form` interaction surfaced via `status: "needs_input"` and resume the paused turn. |
 
 > **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory. Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) defaults to `high` reasoning if advertised.
 
