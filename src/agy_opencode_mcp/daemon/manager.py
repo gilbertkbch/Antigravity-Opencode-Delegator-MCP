@@ -175,6 +175,10 @@ class DaemonManager:
     def _is_process_alive(self) -> bool:
         return self._process is not None and self._process.poll() is None
 
+    def has_exited(self) -> bool:
+        """Return True when a managed daemon process was started and has already terminated."""
+        return self._process is not None and not self._is_process_alive()
+
     async def ensure_running(
         self,
         directory: Path | None = None,

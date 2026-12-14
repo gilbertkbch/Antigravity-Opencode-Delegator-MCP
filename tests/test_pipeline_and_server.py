@@ -412,7 +412,7 @@ async def test_explicit_variant_preserved_and_missing_high_omits_variant(tmp_pat
 
 def test_cap_summary_with_prefix_keeps_status_banners() -> None:
     """Status banners must survive capping of an oversized summary body."""
-    from agy_opencode_mcp.tools.delegation import _cap_summary_with_prefix
+    from agy_opencode_mcp.tools.delegation.results import cap_summary_with_prefix
 
     body = "verbose worker output " * 200
     prefixes = [
@@ -422,7 +422,7 @@ def test_cap_summary_with_prefix_keeps_status_banners() -> None:
         "Turn timed out after 900s and was aborted.\n\n",
     ]
     for prefix in prefixes:
-        summary = _cap_summary_with_prefix(prefix, body, 500, artifact_path=".agents/sessions/ses_demo.md")
+        summary = cap_summary_with_prefix(prefix, body, 500, artifact_path=".agents/sessions/ses_demo.md")
         assert summary.startswith(prefix)
         assert len(summary) <= 500
         assert "[truncated" in summary
@@ -492,10 +492,12 @@ async def test_timeout_prefix_survives_summary_cap(tmp_path: Path) -> None:
     svc, backend = _wire_service(tmp_path)
     backend.summary_text = "Discovery notes covering every module. " * 200
 
-    async def fake_timeout(**_: Any) -> tuple[bool, int]:
-        return True, 1000
+    from agy_opencode_mcp.tools.delegation.turns import StreamOutcome
 
-    svc._run_turn_streamed = fake_timeout  # type: ignore[method-assign]
+    async def fake_timeout(**_: Any) -> StreamOutcome:
+        return StreamOutcome(timed_out=True, since_ts=1000)
+
+    svc._turn_runner.run_streamed = fake_timeout  # type: ignore[method-assign]
     res, err = await svc.delegate_discover(
         objective="Inspect the repository structure without editing.",
         read_only=["app.py"],

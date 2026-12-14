@@ -1,0 +1,665 @@
+"""Public orchestration for delegation, model discovery, control, and resume."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from ...config import ServerConfig
+from ...contract.models import (
+    DaemonStatus,
+    DelegationResult,
+    DiscoveryResult,
+    LimitsSpec,
+    ListModelsResult,
+    ModelInfo,
+    ModelSpec,
+    PendingInteraction,
+    ServerControlResult,
+    TargetFiles,
+    VerificationResult,
+    VerificationSpec,
+)
+from ...contract.scope_guard import ScopeCheckOutcome, evaluate_scope
+from ...contract.validate import (
+    ValidatedBuildOrder,
+    ValidatedDiscoverOrder,
+    ValidationError,
+    _SESSION_ID_RE,
+    validate_build_order,
+    validate_discover_order,
+)
+from ...daemon.http_client import OpenCodeClient, OpenCodeHTTPError
+from ...daemon.manager import DaemonManager, DaemonStartupError
+from ...stream.interactions import InteractionCallback
+from ...stream.sanitize import sanitize_text
+from ...stream.token_guard import ProgressCallback, TokenGuard
+from ...util.git import snapshot_working_tree
+from ...util.locks import SessionLockManager
+from .results import (
+    TurnOutcome,
+    finalize_build_turn,
+    finalize_discover_turn,
+    format_model_fallback_hint,
+)
+from .turns import (
+    DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
+    DEFAULT_FALLBACK_POLL_INTERVAL_S,
+    DEFAULT_HEARTBEAT_INTERVAL_S,
+    StreamOutcome,
+    TurnRunner,
+    send_interaction_reply,
+)
+
+ValidatedOrder = ValidatedBuildOrder | ValidatedDiscoverOrder
+
+
+def build_worker_prompt(order: ValidatedBuildOrder) -> str:
+    """Format a validated mutating work order into a strict worker prompt."""
+    lines = [
+        "Execute this scoped work order strictly inside the authorized files.",
+        f"Working directory: {order.repo_root}",
+        "",
+        "## Objective",
+        order.objective,
+        "",
+        "## Authorized Target Files (STRICT)",
+        f"- Modify ONLY: {order.modify or ['(none)']}",
+        f"- Create ONLY: {order.create or ['(none)']}",
+        f"- Read-only reference: {order.read_only or ['(none)']}",
+        "Do NOT create, edit, or delete any file outside Modify and Create.",
+    ]
+    if order.invariants:
+        lines.append("")
+        lines.append("## Behavioral Invariants")
+        lines.extend(f"- {inv}" for inv in order.invariants)
+    lines.extend(
+        [
+            "",
+            "## Verification Command",
+            f"Run `{order.verification.command}` to self-check before finishing.",
+            "End with a concise executive summary of the exact changes and test results.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_discover_prompt(order: ValidatedDiscoverOrder) -> str:
+    """Format a read-only discovery prompt."""
+    lines = [
+        "Perform READ-ONLY codebase discovery. Do NOT modify, create, or delete any file.",
+        f"Working directory: {order.repo_root}",
+        "",
+        "## Discovery Objective",
+        order.objective,
+    ]
+    if order.read_only:
+        lines.extend(["", "## Suggested Starting Paths", *[f"- {p}" for p in order.read_only]])
+    lines.extend(
+        [
+            "",
+            "Return concise, structured findings citing exact file paths and symbol names.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_needs_input_summary(interaction: PendingInteraction) -> str:
+    """Render concise instructions telling the host agent how to collect input and resume."""
+    lines = [
+        f"OpenCode session `{interaction.session_id}` paused waiting for user input ({interaction.kind}).",
+        f"- Title: {interaction.title}",
+        f"- Request ID: `{interaction.request_id}`",
+    ]
+    if interaction.kind == "permission":
+        if interaction.action:
+            lines.append(f"- Action: `{interaction.action}`")
+        if interaction.resources:
+            lines.append(f"- Resources: {', '.join(interaction.resources)}")
+        if interaction.message:
+            lines.append(f"- Details: {interaction.message}")
+        lines.append(
+            "Ask the user whether to allow once (`once`), always allow (`always`), or reject (`reject`), "
+            "then call `opencode_reply_interaction` with `session_id`, `interaction_kind='permission'`, "
+            "`request_id`, and `decision`."
+        )
+    else:
+        field_keys = [str(f.get("key")) for f in interaction.fields if isinstance(f, dict) and f.get("key")]
+        if field_keys:
+            lines.append(f"- Fields: {', '.join(field_keys)}")
+        lines.append(
+            "Ask the user for the requested field values (see `pending_interaction.fields`), then call "
+            "`opencode_reply_interaction` with `session_id`, `interaction_kind='form'`, `request_id`, "
+            "and `answer` (or `cancel=True`)."
+        )
+    return "\n".join(lines)
+
+
+@dataclass(slots=True)
+class _PausedTurn:
+    """Saved turn context when a turn pauses for user input (`status='needs_input'`)."""
+
+    order: ValidatedOrder
+    pre_snapshot: dict[str, str]
+    authorized_paths: list[str]
+    since_ts: int
+    remaining_wall_clock_s: float
+    guard: TokenGuard
+    secrets: list[str]
+    pending_interaction: PendingInteraction
+
+
+class DelegationService:
+    """Coordinate validation, execution, interaction resume, and result finalization."""
+
+    DEFAULT_HEARTBEAT_INTERVAL_S = DEFAULT_HEARTBEAT_INTERVAL_S
+    DEFAULT_FALLBACK_POLL_INTERVAL_S = DEFAULT_FALLBACK_POLL_INTERVAL_S
+    DEFAULT_BROKEN_SSE_POLL_INTERVAL_S = DEFAULT_BROKEN_SSE_POLL_INTERVAL_S
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        daemon: DaemonManager,
+        client: OpenCodeClient,
+        locks: SessionLockManager | None = None,
+    ) -> None:
+        self.config = config
+        self.daemon = daemon
+        self.client = client
+        self.locks = locks or SessionLockManager()
+        self._paused_turns: dict[str, _PausedTurn] = {}
+        self._turn_runner = TurnRunner(
+            daemon,
+            client,
+            heartbeat_interval_s=self.DEFAULT_HEARTBEAT_INTERVAL_S,
+            fallback_poll_interval_s=self.DEFAULT_FALLBACK_POLL_INTERVAL_S,
+            broken_sse_poll_interval_s=self.DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
+        )
+
+    @property
+    def heartbeat_interval_s(self) -> float:
+        return self._turn_runner.heartbeat_interval_s
+
+    @heartbeat_interval_s.setter
+    def heartbeat_interval_s(self, value: float) -> None:
+        self._turn_runner.heartbeat_interval_s = value
+
+    @property
+    def fallback_poll_interval_s(self) -> float:
+        return self._turn_runner.fallback_poll_interval_s
+
+    @fallback_poll_interval_s.setter
+    def fallback_poll_interval_s(self, value: float) -> None:
+        self._turn_runner.fallback_poll_interval_s = value
+
+    @property
+    def broken_sse_poll_interval_s(self) -> float:
+        return self._turn_runner.broken_sse_poll_interval_s
+
+    @broken_sse_poll_interval_s.setter
+    def broken_sse_poll_interval_s(self, value: float) -> None:
+        self._turn_runner.broken_sse_poll_interval_s = value
+
+    async def delegate_build(
+        self,
+        *,
+        objective: str,
+        target_files: TargetFiles,
+        verification: VerificationSpec,
+        session_id: str | None = None,
+        invariants: list[str] | None = None,
+        model: ModelSpec | None = None,
+        limits: LimitsSpec | None = None,
+        directory: str | None = None,
+        on_progress: ProgressCallback | None = None,
+        on_interaction: InteractionCallback | None = None,
+    ) -> tuple[DelegationResult, bool]:
+        """Run the full L1->L2->L3 pipeline for a scoped mutating work order."""
+        try:
+            order = await validate_build_order(
+                objective=objective,
+                target_files=target_files,
+                verification=verification,
+                session_id=session_id,
+                invariants=invariants or [],
+                model=model,
+                limits=limits,
+                directory=directory,
+                config=self.config,
+                client=self.client,
+            )
+        except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
+            return (
+                DelegationResult(
+                    status="failed",
+                    session_id=session_id or "",
+                    verification_results=VerificationResult(command=verification.command, skipped=True),
+                    summary=sanitize_text(str(exc), self.daemon.credentials.secret_values()),
+                ),
+                True,
+            )
+
+        authorized_paths = [*order.modify, *order.create]
+        lock_key = order.session_id or f"__new__:{order.repo_root}"
+        async with self.locks.get(lock_key):
+            try:
+                turn = await self._execute_turn(
+                    session_id=order.session_id,
+                    repo_root=order.repo_root,
+                    title=order.objective[:80],
+                    prompt_text=build_worker_prompt(order),
+                    model=order.model,
+                    limits=order.limits,
+                    authorized_paths=authorized_paths,
+                    on_progress=on_progress,
+                    on_interaction=on_interaction,
+                )
+                if turn.pending_interaction is not None:
+                    self._record_paused_turn(order, turn, authorized_paths)
+                    res = self._needs_input_result(order, turn.session_id, turn.pending_interaction)
+                    assert isinstance(res, DelegationResult)
+                    return res, False
+                return await finalize_build_turn(order, turn, archive_dir=self.config.archive_dir)
+            except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                return (
+                    DelegationResult(
+                        status="failed",
+                        session_id=order.session_id or "",
+                        verification_results=VerificationResult(command=order.verification.command, skipped=True),
+                        summary=self._format_transport_error(exc, order.model),
+                    ),
+                    True,
+                )
+
+    async def delegate_discover(
+        self,
+        *,
+        objective: str,
+        read_only: list[str] | None = None,
+        session_id: str | None = None,
+        model: ModelSpec | None = None,
+        limits: LimitsSpec | None = None,
+        directory: str | None = None,
+        on_progress: ProgressCallback | None = None,
+        on_interaction: InteractionCallback | None = None,
+    ) -> tuple[DiscoveryResult, bool]:
+        """Run an isolated read-only discovery session with post-execution tree guard."""
+        try:
+            order = await validate_discover_order(
+                objective=objective,
+                read_only=read_only or [],
+                session_id=session_id,
+                model=model,
+                limits=limits,
+                directory=directory,
+                config=self.config,
+                client=self.client,
+            )
+        except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
+            return (
+                DiscoveryResult(
+                    status="failed",
+                    session_id=session_id or "",
+                    summary=sanitize_text(str(exc), self.daemon.credentials.secret_values()),
+                ),
+                True,
+            )
+
+        lock_key = order.session_id or f"__discover__:{order.repo_root}"
+        async with self.locks.get(lock_key):
+            try:
+                turn = await self._execute_turn(
+                    session_id=order.session_id,
+                    repo_root=order.repo_root,
+                    title=f"discover: {order.objective[:70]}",
+                    prompt_text=build_discover_prompt(order),
+                    model=order.model,
+                    limits=order.limits,
+                    authorized_paths=[],
+                    on_progress=on_progress,
+                    on_interaction=on_interaction,
+                )
+                if turn.pending_interaction is not None:
+                    self._record_paused_turn(order, turn, [])
+                    res = self._needs_input_result(order, turn.session_id, turn.pending_interaction)
+                    assert isinstance(res, DiscoveryResult)
+                    return res, False
+                return await finalize_discover_turn(order, turn, archive_dir=self.config.archive_dir)
+            except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                return (
+                    DiscoveryResult(
+                        status="failed",
+                        session_id=order.session_id or "",
+                        summary=self._format_transport_error(exc, order.model),
+                    ),
+                    True,
+                )
+
+    async def list_models(self, provider: str | None = None, directory: str | None = None) -> ListModelsResult:
+        """Enumerate available OpenCode models."""
+        target_dir = Path(directory).expanduser().resolve() if directory else self.config.default_directory
+        raw_models = await self.client.list_models(directory=target_dir)
+        models: list[ModelInfo] = []
+        for entry in raw_models:
+            if not isinstance(entry, dict):
+                continue
+            prov = str(entry.get("providerID") or entry.get("provider") or "")
+            if provider and prov != provider:
+                continue
+            model_id = str(entry.get("modelID") or entry.get("id") or "")
+            models.append(
+                ModelInfo(
+                    id=model_id,
+                    name=str(entry.get("name") or model_id),
+                    provider=prov,
+                    free=bool(entry.get("free", False)),
+                    context_window=entry.get("contextWindow") or entry.get("context_window"),
+                )
+            )
+        return ListModelsResult(models=models)
+
+    async def server_control(
+        self,
+        action: Literal["status", "restart", "abort"],
+        *,
+        session_id: str | None = None,
+        directory: str | None = None,
+    ) -> ServerControlResult:
+        """Inspect daemon status, force a clean restart, or abort a running turn."""
+        target_dir = Path(directory).expanduser().resolve() if directory else None
+        aborted: bool | None = None
+        msg = ""
+
+        if action == "status":
+            if self.config.auto_serve and self.daemon.info().state == "stopped":
+                await self.daemon.ensure_running(target_dir)
+            msg = f"Daemon is {self.daemon.info().state}."
+        elif action == "restart":
+            await self.daemon.restart(target_dir)
+            msg = "Daemon restarted cleanly."
+        elif action == "abort":
+            if not session_id:
+                raise ValidationError("session_id is required when action='abort'.")
+            aborted = await self.client.abort_session(session_id, directory=target_dir)
+            msg = f"Aborted session {session_id}."
+
+        info = self.daemon.info()
+        return ServerControlResult(
+            daemon=DaemonStatus(
+                state=info.state,
+                pid=info.pid,
+                port=info.port,
+                hostname=info.hostname,
+                cwd=info.cwd,
+                uptime_s=info.uptime_s,
+                restarts=info.restarts,
+                version=info.version,
+            ),
+            aborted=aborted,
+            message=msg,
+        )
+
+    async def reply_interaction(
+        self,
+        *,
+        session_id: str,
+        interaction_kind: Literal["permission", "form"],
+        request_id: str,
+        decision: Literal["once", "always", "reject"] | None = None,
+        answer: dict[str, Any] | None = None,
+        message: str | None = None,
+        cancel: bool = False,
+        directory: str | None = None,
+        on_progress: ProgressCallback | None = None,
+        on_interaction: InteractionCallback | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Submit a reply to a pending OpenCode interaction and resume any paused turn."""
+        cleaned_sid = session_id.strip()
+        if not _SESSION_ID_RE.match(cleaned_sid):
+            return {"status": "failed", "session_id": session_id, "summary": f"Invalid session_id format: {session_id!r}."}, True
+        cleaned_req = request_id.strip()
+        if not cleaned_req:
+            return {"status": "failed", "session_id": cleaned_sid, "summary": "request_id must be non-empty."}, True
+
+        if interaction_kind == "permission":
+            eff_decision: Literal["once", "always", "reject"] | None = "reject" if cancel else decision
+            if eff_decision not in {"once", "always", "reject"}:
+                return {
+                    "status": "failed",
+                    "session_id": cleaned_sid,
+                    "summary": "decision ('once', 'always', or 'reject') is required for permission interactions.",
+                }, True
+        elif not cancel and not isinstance(answer, dict):
+            return {
+                "status": "failed",
+                "session_id": cleaned_sid,
+                "summary": "answer (object) is required for form interactions unless cancel=True.",
+            }, True
+
+        async with self.locks.get(cleaned_sid):
+            paused = self._paused_turns.pop(cleaned_sid, None)
+            target_dir = (
+                paused.order.repo_root
+                if paused is not None
+                else (Path(directory).expanduser().resolve() if directory else self.config.default_directory)
+            )
+            try:
+                await send_interaction_reply(
+                    self.client,
+                    session_id=cleaned_sid,
+                    interaction_kind=interaction_kind,
+                    request_id=cleaned_req,
+                    directory=target_dir,
+                    decision=decision,
+                    answer=answer,
+                    message=message,
+                    cancel=cancel,
+                )
+            except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                if paused is not None:
+                    self._paused_turns[cleaned_sid] = paused
+                err_text = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+                return {"status": "failed", "session_id": cleaned_sid, "summary": err_text}, True
+
+            if paused is None:
+                return {
+                    "status": "replied",
+                    "session_id": cleaned_sid,
+                    "interaction_kind": interaction_kind,
+                    "request_id": cleaned_req,
+                    "message": "Interaction reply submitted to OpenCode.",
+                }, False
+
+            paused.guard.mark_interaction_resolved(interaction_kind, cleaned_req)
+            try:
+                stream = await self._turn_runner.run_streamed(
+                    session_id=cleaned_sid,
+                    prompt_text=None,
+                    model=paused.order.model,
+                    wall_clock_s=paused.remaining_wall_clock_s,
+                    repo_root=paused.order.repo_root,
+                    guard=paused.guard,
+                    on_progress=on_progress,
+                    on_interaction=on_interaction,
+                    initial_since_ts=paused.since_ts,
+                )
+                if stream.pending_interaction is not None:
+                    paused.pending_interaction = stream.pending_interaction
+                    paused.remaining_wall_clock_s = stream.remaining_wall_clock_s
+                    self._paused_turns[cleaned_sid] = paused
+                    res = self._needs_input_result(paused.order, cleaned_sid, stream.pending_interaction)
+                    return res.model_dump(), False
+
+                turn = await self._build_turn_outcome(
+                    session_id=cleaned_sid,
+                    repo_root=paused.order.repo_root,
+                    pre_snapshot=paused.pre_snapshot,
+                    authorized_paths=paused.authorized_paths,
+                    stream=stream,
+                    guard=paused.guard,
+                    secrets=paused.secrets,
+                )
+                final_res, is_err = await self._finalize_order_turn(paused.order, turn)
+                return final_res.model_dump(), is_err
+            except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                return {
+                    "status": "failed",
+                    "session_id": cleaned_sid,
+                    "summary": self._format_transport_error(exc, paused.order.model),
+                }, True
+
+    async def _execute_turn(
+        self,
+        *,
+        session_id: str | None,
+        repo_root: Path,
+        title: str,
+        prompt_text: str,
+        model: ModelSpec,
+        limits: LimitsSpec,
+        authorized_paths: list[str],
+        on_progress: ProgressCallback | None,
+        on_interaction: InteractionCallback | None = None,
+    ) -> TurnOutcome:
+        """Ensure the daemon, stream one turn, and capture scope/telemetry state."""
+        await self.daemon.ensure_running(repo_root)
+        pre_snapshot = await snapshot_working_tree(repo_root)
+
+        active_session_id = session_id
+        if active_session_id is None:
+            created = await self.client.create_session(title=title, directory=repo_root)
+            active_session_id = str(created["id"])
+
+        secrets = self.daemon.credentials.secret_values()
+        guard = TokenGuard(
+            session_id=active_session_id,
+            max_output_chars=limits.max_output_chars,
+            extra_secrets=secrets,
+        )
+        stream = await self._turn_runner.run_streamed(
+            session_id=active_session_id,
+            prompt_text=prompt_text,
+            model=model,
+            wall_clock_s=float(limits.wall_clock_s),
+            repo_root=repo_root,
+            guard=guard,
+            on_progress=on_progress,
+            on_interaction=on_interaction,
+        )
+        if stream.pending_interaction is not None:
+            return TurnOutcome(
+                session_id=active_session_id,
+                since_ts=stream.since_ts,
+                timed_out=False,
+                scope=ScopeCheckOutcome(files_changed=[], violations=[]),
+                messages=[],
+                session_meta={},
+                guard=guard,
+                secrets=secrets,
+                pre_snapshot=pre_snapshot,
+                pending_interaction=stream.pending_interaction,
+                remaining_wall_clock_s=stream.remaining_wall_clock_s,
+            )
+
+        return await self._build_turn_outcome(
+            session_id=active_session_id,
+            repo_root=repo_root,
+            pre_snapshot=pre_snapshot,
+            authorized_paths=authorized_paths,
+            stream=stream,
+            guard=guard,
+            secrets=secrets,
+        )
+
+    async def _build_turn_outcome(
+        self,
+        *,
+        session_id: str,
+        repo_root: Path,
+        pre_snapshot: dict[str, str],
+        authorized_paths: list[str],
+        stream: StreamOutcome,
+        guard: TokenGuard,
+        secrets: list[str],
+    ) -> TurnOutcome:
+        """Capture post-turn scope diff and session records into a `TurnOutcome`."""
+        post_snapshot = await snapshot_working_tree(repo_root)
+        scope = evaluate_scope(
+            pre_snapshot=pre_snapshot,
+            post_snapshot=post_snapshot,
+            authorized_paths=authorized_paths,
+        )
+        messages, session_meta = await self._turn_runner.fetch_session_records(session_id, repo_root)
+        return TurnOutcome(
+            session_id=session_id,
+            since_ts=stream.since_ts,
+            timed_out=stream.timed_out,
+            scope=scope,
+            messages=messages,
+            session_meta=session_meta,
+            guard=guard,
+            secrets=secrets,
+            pre_snapshot=pre_snapshot,
+            pending_interaction=None,
+            remaining_wall_clock_s=stream.remaining_wall_clock_s,
+        )
+
+    def _record_paused_turn(
+        self,
+        order: ValidatedOrder,
+        turn: TurnOutcome,
+        authorized_paths: list[str],
+    ) -> None:
+        assert turn.pending_interaction is not None
+        self._paused_turns[turn.session_id] = _PausedTurn(
+            order=order,
+            pre_snapshot=turn.pre_snapshot,
+            authorized_paths=authorized_paths,
+            since_ts=turn.since_ts,
+            remaining_wall_clock_s=turn.remaining_wall_clock_s,
+            guard=turn.guard,
+            secrets=turn.secrets,
+            pending_interaction=turn.pending_interaction,
+        )
+
+    @staticmethod
+    def _needs_input_result(
+        order: ValidatedOrder,
+        session_id: str,
+        interaction: PendingInteraction,
+    ) -> DelegationResult | DiscoveryResult:
+        summary = format_needs_input_summary(interaction)
+        if isinstance(order, ValidatedBuildOrder):
+            return DelegationResult(
+                status="needs_input",
+                session_id=session_id,
+                verification_results=VerificationResult(command=order.verification.command, skipped=True),
+                summary=summary,
+                pending_interaction=interaction,
+            )
+        return DiscoveryResult(
+            status="needs_input",
+            session_id=session_id,
+            summary=summary,
+            pending_interaction=interaction,
+        )
+
+    async def _finalize_order_turn(
+        self,
+        order: ValidatedOrder,
+        turn: TurnOutcome,
+    ) -> tuple[DelegationResult | DiscoveryResult, bool]:
+        if isinstance(order, ValidatedBuildOrder):
+            return await finalize_build_turn(order, turn, archive_dir=self.config.archive_dir)
+        return await finalize_discover_turn(order, turn, archive_dir=self.config.archive_dir)
+
+    def _format_transport_error(
+        self,
+        exc: DaemonStartupError | OpenCodeHTTPError,
+        model: ModelSpec,
+    ) -> str:
+        err_summary = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+        if isinstance(exc, OpenCodeHTTPError):
+            err_summary += format_model_fallback_hint(err_summary, model)
+        return err_summary
