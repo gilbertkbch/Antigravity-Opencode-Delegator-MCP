@@ -24,6 +24,7 @@ from .contract.models import (
 from .contract.validate import ValidationError
 from .daemon.http_client import OpenCodeClient, OpenCodeHTTPError
 from .daemon.manager import DaemonManager, DaemonStartupError
+from .stream.interactions import make_mcp_interaction_handler
 from .tools.delegation import DelegationService, ProgressCallback
 
 SERVER_INSTRUCTIONS = (
@@ -37,6 +38,8 @@ SERVER_INSTRUCTIONS = (
     "If that model hits a "
     "rate limit or fails, STOP automatic retries, call `opencode_list_models`, and ask the user whether to "
     "switch to the paid DeepSeek v4.1 Flash model or specify another available OpenCode model. "
+    "If a tool returns `status: \"needs_input\"` with a `pending_interaction`, ask the user via `ask_question` "
+    "(or chat) and call `opencode_reply_interaction` to submit the reply and resume the paused turn. "
     "On `scope_violation`, `verification_failed`, or `failed`, STOP automated retries and surface the JSON result "
     "and `artifact_path` to the user."
 )
@@ -130,6 +133,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             limits=limits,
             directory=directory,
             on_progress=_progress_callback(ctx),
+            on_interaction=make_mcp_interaction_handler(ctx),
         )
         return _tool_result(result.model_dump(), is_error=is_err)
 
@@ -164,6 +168,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             limits=limits,
             directory=directory,
             on_progress=_progress_callback(ctx),
+            on_interaction=make_mcp_interaction_handler(ctx),
         )
         return _tool_result(result.model_dump(), is_error=is_err)
 
@@ -213,6 +218,45 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             return _tool_result(res.model_dump(), is_error=False)
         except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
             return _tool_result({"error": str(exc)}, is_error=True)
+
+    @mcp.tool(
+        name="opencode_reply_interaction",
+        title="Reply to OpenCode Interaction and Resume Turn",
+        description=(
+            "Submit a user's reply (or cancellation) to a pending OpenCode permission or form interaction "
+            "surfaced via `status: 'needs_input'`, then resume streaming, Scope Guard, verification, and archival."
+        ),
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    async def opencode_reply_interaction(
+        session_id: str,
+        interaction_kind: Literal["permission", "form"],
+        request_id: str,
+        decision: Literal["once", "always", "reject"] | None = None,
+        answer: dict[str, Any] | None = None,
+        message: str | None = None,
+        cancel: bool = False,
+        directory: str | None = None,
+        ctx: Context | None = None,
+    ) -> CallToolResult:
+        payload, is_err = await service.reply_interaction(
+            session_id=session_id,
+            interaction_kind=interaction_kind,
+            request_id=request_id,
+            decision=decision,
+            answer=answer,
+            message=message,
+            cancel=cancel,
+            directory=directory,
+            on_progress=_progress_callback(ctx),
+            on_interaction=make_mcp_interaction_handler(ctx),
+        )
+        return _tool_result(payload, is_error=is_err)
 
     return mcp
 

@@ -45,7 +45,15 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 
 - The server auto-spawns `opencode serve` for the target `directory` with **up to 3 startup attempts** (exponential backoff) and returns `status: "failed"` if all attempts fail.
 - With `OPENCODE_AUTO_SERVE=false`, it never spawns implicitly: it reuses an already-running daemon for the same directory or **fails fast** with an actionable error. Start it explicitly with `opencode_server_control` `action="restart"`, or leave auto-serve enabled.
-- **Long-running turns & keep-alive**: `limits.wall_clock_s` defaults to `900`s (15 min; ceiling `7200`s) and `verification.timeout_s` defaults to `300`s (5 min). `send_prompt` honors the full `wall_clock_s` budget (not capped at 60s), while `_run_turn_streamed` emits periodic `notifications/progress` heartbeats (~every 30s) when SSE is quiet and checks daemon/session error state in its fallback poll instead of polling `/message` every 1s.
+- **Long-running turns & keep-alive**: `setup.py` registers `"timeoutSeconds": -1` in `mcp_config.json` so Antigravity's default 3-minute MCP tool-call limit does not cut off long turns; `limits.wall_clock_s` defaults to `900`s (15 min; ceiling `7200`s) and `verification.timeout_s` defaults to `300`s (5 min). `wall_clock_s` pauses indefinitely while waiting on interactive user prompts, and `_run_turn_streamed` emits periodic `notifications/progress` heartbeats (~every 30s) when SSE is quiet.
+
+## OpenCode Interactive Prompts (`permission.asked` & `form.created`)
+
+- When the connected Antigravity client advertises MCP Elicitation, OpenCode permission requests and forms are forwarded mid-call via MCP Elicitation (`elicit_form` / `elicit_url`) without interrupting the turn.
+- If elicitation is unavailable (or a form uses unsupported conditional fields), `delegate_build` / `delegate_discover` returns `status: "needs_input"` (`isError: false`) with a `pending_interaction` object:
+  1. Present the prompt or form fields to the user using `ask_question` (or plain chat).
+  2. Call `opencode_reply_interaction` with `session_id`, `interaction_kind` (`"permission"` or `"form"`), `request_id`, and `decision` (`"once"`/`"always"`/`"reject"`) or `answer` (or `cancel=True`).
+  3. The server submits the reply, resumes streaming the paused turn, and finishes the original Scope Guard, verification, and archival pipeline.
 
 ## Escalation & Cost Discipline
 

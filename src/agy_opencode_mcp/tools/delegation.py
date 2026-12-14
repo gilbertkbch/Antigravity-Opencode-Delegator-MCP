@@ -18,6 +18,7 @@ from ..contract.models import (
     ListModelsResult,
     ModelInfo,
     ModelSpec,
+    PendingInteraction,
     ServerControlResult,
     TargetFiles,
     VerificationResult,
@@ -28,12 +29,18 @@ from ..contract.validate import (
     ValidatedBuildOrder,
     ValidatedDiscoverOrder,
     ValidationError,
+    _SESSION_ID_RE,
     validate_build_order,
     validate_discover_order,
 )
 from ..daemon.http_client import OpenCodeClient, OpenCodeHTTPError
 from ..daemon.manager import DaemonManager, DaemonStartupError
 from ..session.archiver import archive_discovery_turn, archive_session_turn
+from ..stream.interactions import (
+    InteractionCallback,
+    parse_form_interaction,
+    parse_permission_interaction,
+)
 from ..stream.sanitize import sanitize_text
 from ..stream.token_guard import ProgressCallback, StreamedTurnCapture, TokenGuard, cap_text
 from ..util.git import snapshot_working_tree
@@ -172,6 +179,57 @@ class _TurnOutcome:
     session_meta: dict[str, Any]
     guard: TokenGuard
     secrets: list[str]
+    pre_snapshot: dict[str, str]
+    pending_interaction: PendingInteraction | None = None
+    remaining_wall_clock_s: float = 0.0
+
+
+@dataclass(slots=True)
+class _PausedTurn:
+    """Saved turn context when a turn pauses for user input (`status='needs_input'`)."""
+
+    kind: Literal["build", "discover"]
+    build_order: ValidatedBuildOrder | None
+    discover_order: ValidatedDiscoverOrder | None
+    repo_root: Path
+    pre_snapshot: dict[str, str]
+    authorized_paths: list[str]
+    since_ts: int
+    remaining_wall_clock_s: float
+    guard: TokenGuard
+    secrets: list[str]
+    pending_interaction: PendingInteraction
+
+
+def _format_needs_input_summary(interaction: PendingInteraction) -> str:
+    """Render concise instructions telling the host agent how to collect input and resume."""
+    lines = [
+        f"OpenCode session `{interaction.session_id}` paused waiting for user input ({interaction.kind}).",
+        f"- Title: {interaction.title}",
+        f"- Request ID: `{interaction.request_id}`",
+    ]
+    if interaction.kind == "permission":
+        if interaction.action:
+            lines.append(f"- Action: `{interaction.action}`")
+        if interaction.resources:
+            lines.append(f"- Resources: {', '.join(interaction.resources)}")
+        if interaction.message:
+            lines.append(f"- Details: {interaction.message}")
+        lines.append(
+            "Ask the user whether to allow once (`once`), always allow (`always`), or reject (`reject`), "
+            "then call `opencode_reply_interaction` with `session_id`, `interaction_kind='permission'`, "
+            "`request_id`, and `decision`."
+        )
+    else:
+        field_keys = [str(f.get("key")) for f in interaction.fields if isinstance(f, dict) and f.get("key")]
+        if field_keys:
+            lines.append(f"- Fields: {', '.join(field_keys)}")
+        lines.append(
+            "Ask the user for the requested field values (see `pending_interaction.fields`), then call "
+            "`opencode_reply_interaction` with `session_id`, `interaction_kind='form'`, `request_id`, "
+            "and `answer` (or `cancel=True`)."
+        )
+    return "\n".join(lines)
 
 
 class DelegationService:
@@ -195,6 +253,7 @@ class DelegationService:
         self.heartbeat_interval_s = self.DEFAULT_HEARTBEAT_INTERVAL_S
         self.fallback_poll_interval_s = self.DEFAULT_FALLBACK_POLL_INTERVAL_S
         self.broken_sse_poll_interval_s = self.DEFAULT_BROKEN_SSE_POLL_INTERVAL_S
+        self._paused_turns: dict[str, _PausedTurn] = {}
 
     async def delegate_build(
         self,
@@ -208,6 +267,7 @@ class DelegationService:
         limits: LimitsSpec | None = None,
         directory: str | None = None,
         on_progress: ProgressCallback | None = None,
+        on_interaction: InteractionCallback | None = None,
     ) -> tuple[DelegationResult, bool]:
         """Run the full L1->L2->L3 pipeline for a scoped mutating work order."""
         try:
@@ -246,86 +306,35 @@ class DelegationService:
                     limits=order.limits,
                     authorized_paths=[*order.modify, *order.create],
                     on_progress=on_progress,
+                    on_interaction=on_interaction,
                 )
 
-                if turn.timed_out:
-                    status: Literal["completed", "failed", "scope_violation", "verification_failed", "timeout", "aborted"] = "timeout"
-                    ver_result = VerificationResult(command=order.verification.command, skipped=True)
-                elif not turn.scope.passed:
-                    status = "scope_violation"
-                    ver_result = VerificationResult(command=order.verification.command, skipped=True)
-                elif turn.guard.is_interrupted:
-                    status = "aborted"
-                    ver_result = VerificationResult(command=order.verification.command, skipped=True)
-                elif turn.guard.error_message and not turn.scope.files_changed:
-                    status = "failed"
-                    ver_result = VerificationResult(command=order.verification.command, skipped=True)
-                else:
-                    ver_result = await run_verification(
-                        order.repo_root,
-                        order.verification.command,
-                        timeout_s=order.verification.timeout_s,
-                        max_output_chars=order.limits.max_output_chars,
+                if turn.pending_interaction is not None:
+                    self._paused_turns[turn.session_id] = _PausedTurn(
+                        kind="build",
+                        build_order=order,
+                        discover_order=None,
+                        repo_root=order.repo_root,
+                        pre_snapshot=turn.pre_snapshot,
+                        authorized_paths=[*order.modify, *order.create],
+                        since_ts=turn.since_ts,
+                        remaining_wall_clock_s=turn.remaining_wall_clock_s,
+                        guard=turn.guard,
+                        secrets=turn.secrets,
+                        pending_interaction=turn.pending_interaction,
                     )
-                    status = "completed" if ver_result.exit_code == 0 else "verification_failed"
+                    return (
+                        DelegationResult(
+                            status="needs_input",
+                            session_id=turn.session_id,
+                            verification_results=VerificationResult(command=order.verification.command, skipped=True),
+                            summary=_format_needs_input_summary(turn.pending_interaction),
+                            pending_interaction=turn.pending_interaction,
+                        ),
+                        False,
+                    )
 
-                ver_result = ver_result.model_copy(
-                    update={"output_tail": sanitize_text(ver_result.output_tail, turn.secrets)}
-                )
-
-                prelim = turn.guard.build_summary(
-                    messages=turn.messages,
-                    since_ts=turn.since_ts,
-                    session_meta=turn.session_meta,
-                )
-                summary_prefix = self._status_prefix(
-                    status,
-                    wall_clock_s=order.limits.wall_clock_s,
-                    scope_violations=turn.scope.violations,
-                )
-
-                artifact_path = await archive_session_turn(
-                    repo_root=order.repo_root,
-                    archive_dir=self.config.archive_dir,
-                    session_id=turn.session_id,
-                    status=status,
-                    objective=order.objective,
-                    authorized_files=[*order.modify, *order.create],
-                    files_changed=turn.scope.files_changed,
-                    scope_violations=turn.scope.violations,
-                    verification=ver_result,
-                    token_usage=prelim.token_usage,
-                    tool_trace=prelim.tool_trace,
-                    summary=summary_prefix + prelim.summary,
-                    messages=turn.messages,
-                    session_meta=turn.session_meta,
-                    extra_secrets=turn.secrets,
-                )
-
-                final_capture, combined_summary = self._finalize_summary(
-                    guard=turn.guard,
-                    messages=turn.messages,
-                    since_ts=turn.since_ts,
-                    session_meta=turn.session_meta,
-                    summary_prefix=summary_prefix,
-                    status=status,
-                    model=order.model,
-                    secrets=turn.secrets,
-                    max_output_chars=order.limits.max_output_chars,
-                    artifact_path=artifact_path,
-                )
-
-                result = DelegationResult(
-                    status=status,
-                    session_id=turn.session_id,
-                    files_changed=turn.scope.files_changed,
-                    scope_violations=turn.scope.violations,
-                    verification_results=ver_result,
-                    token_usage=final_capture.token_usage,
-                    summary=combined_summary,
-                    artifact_path=artifact_path,
-                )
-                return result, (status != "completed")
+                return await self._finalize_build_turn(order, turn)
             except (DaemonStartupError, OpenCodeHTTPError) as exc:
                 err_summary = sanitize_text(str(exc), self.daemon.credentials.secret_values())
                 if isinstance(exc, OpenCodeHTTPError):
@@ -350,6 +359,7 @@ class DelegationService:
         limits: LimitsSpec | None = None,
         directory: str | None = None,
         on_progress: ProgressCallback | None = None,
+        on_interaction: InteractionCallback | None = None,
     ) -> tuple[DiscoveryResult, bool]:
         """Run an isolated read-only discovery session with post-execution tree guard."""
         try:
@@ -385,70 +395,34 @@ class DelegationService:
                     limits=order.limits,
                     authorized_paths=[],
                     on_progress=on_progress,
+                    on_interaction=on_interaction,
                 )
 
-                if turn.timed_out:
-                    status: Literal["completed", "failed", "scope_violation", "timeout", "aborted"] = "timeout"
-                elif not turn.scope.passed:
-                    status = "scope_violation"
-                elif turn.guard.is_interrupted:
-                    status = "aborted"
-                elif turn.guard.error_message:
-                    status = "failed"
-                else:
-                    status = "completed"
+                if turn.pending_interaction is not None:
+                    self._paused_turns[turn.session_id] = _PausedTurn(
+                        kind="discover",
+                        build_order=None,
+                        discover_order=order,
+                        repo_root=order.repo_root,
+                        pre_snapshot=turn.pre_snapshot,
+                        authorized_paths=[],
+                        since_ts=turn.since_ts,
+                        remaining_wall_clock_s=turn.remaining_wall_clock_s,
+                        guard=turn.guard,
+                        secrets=turn.secrets,
+                        pending_interaction=turn.pending_interaction,
+                    )
+                    return (
+                        DiscoveryResult(
+                            status="needs_input",
+                            session_id=turn.session_id,
+                            summary=_format_needs_input_summary(turn.pending_interaction),
+                            pending_interaction=turn.pending_interaction,
+                        ),
+                        False,
+                    )
 
-                prelim = turn.guard.build_summary(
-                    messages=turn.messages,
-                    since_ts=turn.since_ts,
-                    session_meta=turn.session_meta,
-                )
-                prefix = self._status_prefix(
-                    status,
-                    wall_clock_s=order.limits.wall_clock_s,
-                    scope_violations=turn.scope.violations,
-                    read_only=True,
-                )
-
-                artifact_path = await archive_discovery_turn(
-                    repo_root=order.repo_root,
-                    archive_dir=self.config.archive_dir,
-                    session_id=turn.session_id,
-                    status=status,
-                    objective=order.objective,
-                    read_only_hints=order.read_only,
-                    files_changed=turn.scope.files_changed,
-                    scope_violations=turn.scope.violations,
-                    token_usage=prelim.token_usage,
-                    tool_trace=prelim.tool_trace,
-                    summary=prefix + prelim.summary,
-                    messages=turn.messages,
-                    session_meta=turn.session_meta,
-                    extra_secrets=turn.secrets,
-                )
-
-                final_capture, disc_summary = self._finalize_summary(
-                    guard=turn.guard,
-                    messages=turn.messages,
-                    since_ts=turn.since_ts,
-                    session_meta=turn.session_meta,
-                    summary_prefix=prefix,
-                    status=status,
-                    model=order.model,
-                    secrets=turn.secrets,
-                    max_output_chars=order.limits.max_output_chars,
-                    artifact_path=artifact_path,
-                )
-                result = DiscoveryResult(
-                    status=status,
-                    session_id=turn.session_id,
-                    files_changed=turn.scope.files_changed,
-                    scope_violations=turn.scope.violations,
-                    token_usage=final_capture.token_usage,
-                    summary=disc_summary,
-                    artifact_path=artifact_path,
-                )
-                return result, (status != "completed")
+                return await self._finalize_discover_turn(order, turn)
             except (DaemonStartupError, OpenCodeHTTPError) as exc:
                 err_summary = sanitize_text(str(exc), self.daemon.credentials.secret_values())
                 if isinstance(exc, OpenCodeHTTPError):
@@ -526,6 +500,320 @@ class DelegationService:
             message=msg,
         )
 
+    async def reply_interaction(
+        self,
+        *,
+        session_id: str,
+        interaction_kind: Literal["permission", "form"],
+        request_id: str,
+        decision: Literal["once", "always", "reject"] | None = None,
+        answer: dict[str, Any] | None = None,
+        message: str | None = None,
+        cancel: bool = False,
+        directory: str | None = None,
+        on_progress: ProgressCallback | None = None,
+        on_interaction: InteractionCallback | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Submit a reply to a pending OpenCode interaction and resume any paused turn."""
+        cleaned_sid = session_id.strip()
+        if not _SESSION_ID_RE.match(cleaned_sid):
+            return {"status": "failed", "session_id": session_id, "summary": f"Invalid session_id format: {session_id!r}."}, True
+        cleaned_req = request_id.strip()
+        if not cleaned_req:
+            return {"status": "failed", "session_id": cleaned_sid, "summary": "request_id must be non-empty."}, True
+
+        if interaction_kind == "permission":
+            eff_decision: Literal["once", "always", "reject"] | None = "reject" if cancel else decision
+            if eff_decision not in {"once", "always", "reject"}:
+                return {
+                    "status": "failed",
+                    "session_id": cleaned_sid,
+                    "summary": "decision ('once', 'always', or 'reject') is required for permission interactions.",
+                }, True
+        else:
+            if not cancel and not isinstance(answer, dict):
+                return {
+                    "status": "failed",
+                    "session_id": cleaned_sid,
+                    "summary": "answer (object) is required for form interactions unless cancel=True.",
+                }, True
+
+        async with self.locks.get(cleaned_sid):
+            paused = self._paused_turns.pop(cleaned_sid, None)
+            target_dir = (
+                paused.repo_root
+                if paused is not None
+                else (Path(directory).expanduser().resolve() if directory else self.config.default_directory)
+            )
+            try:
+                if interaction_kind == "permission":
+                    eff_dec: Literal["once", "always", "reject"] = "reject" if cancel else decision  # type: ignore[assignment]
+                    await self.client.reply_permission(
+                        cleaned_sid,
+                        cleaned_req,
+                        eff_dec,
+                        message=message,
+                        directory=target_dir,
+                    )
+                elif cancel:
+                    with contextlib.suppress(OpenCodeHTTPError):
+                        await self.client.cancel_form(cleaned_sid, cleaned_req, directory=target_dir)
+                else:
+                    await self.client.reply_form(
+                        cleaned_sid,
+                        cleaned_req,
+                        answer or {},
+                        directory=target_dir,
+                    )
+            except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                if paused is not None:
+                    self._paused_turns[cleaned_sid] = paused
+                err_text = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+                return {"status": "failed", "session_id": cleaned_sid, "summary": err_text}, True
+
+            if paused is None:
+                return {
+                    "status": "replied",
+                    "session_id": cleaned_sid,
+                    "interaction_kind": interaction_kind,
+                    "request_id": cleaned_req,
+                    "message": "Interaction reply submitted to OpenCode.",
+                }, False
+
+            paused.guard.mark_interaction_resolved(interaction_kind, cleaned_req)
+            try:
+                timed_out, since_ts, next_interaction, remaining_s = await self._run_turn_streamed(
+                    session_id=cleaned_sid,
+                    prompt_text=None,
+                    model=(paused.build_order.model if paused.build_order else paused.discover_order.model),  # type: ignore[union-attr]
+                    wall_clock_s=paused.remaining_wall_clock_s,
+                    repo_root=paused.repo_root,
+                    guard=paused.guard,
+                    on_progress=on_progress,
+                    on_interaction=on_interaction,
+                    initial_since_ts=paused.since_ts,
+                )
+
+                if next_interaction is not None:
+                    paused.pending_interaction = next_interaction
+                    paused.remaining_wall_clock_s = remaining_s
+                    self._paused_turns[cleaned_sid] = paused
+                    if paused.kind == "build" and paused.build_order is not None:
+                        res_b = DelegationResult(
+                            status="needs_input",
+                            session_id=cleaned_sid,
+                            verification_results=VerificationResult(command=paused.build_order.verification.command, skipped=True),
+                            summary=_format_needs_input_summary(next_interaction),
+                            pending_interaction=next_interaction,
+                        )
+                        return res_b.model_dump(), False
+                    res_d = DiscoveryResult(
+                        status="needs_input",
+                        session_id=cleaned_sid,
+                        summary=_format_needs_input_summary(next_interaction),
+                        pending_interaction=next_interaction,
+                    )
+                    return res_d.model_dump(), False
+
+                post_snapshot = await snapshot_working_tree(paused.repo_root)
+                scope = evaluate_scope(
+                    pre_snapshot=paused.pre_snapshot,
+                    post_snapshot=post_snapshot,
+                    authorized_paths=paused.authorized_paths,
+                )
+                messages, session_meta = await self._fetch_session_records(cleaned_sid, paused.repo_root)
+                turn = _TurnOutcome(
+                    session_id=cleaned_sid,
+                    since_ts=since_ts,
+                    timed_out=timed_out,
+                    scope=scope,
+                    messages=messages,
+                    session_meta=session_meta,
+                    guard=paused.guard,
+                    secrets=paused.secrets,
+                    pre_snapshot=paused.pre_snapshot,
+                    pending_interaction=None,
+                    remaining_wall_clock_s=remaining_s,
+                )
+                if paused.kind == "build" and paused.build_order is not None:
+                    final_b, is_err_b = await self._finalize_build_turn(paused.build_order, turn)
+                    return final_b.model_dump(), is_err_b
+                assert paused.discover_order is not None
+                final_d, is_err_d = await self._finalize_discover_turn(paused.discover_order, turn)
+                return final_d.model_dump(), is_err_d
+            except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                err_text = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+                return {"status": "failed", "session_id": cleaned_sid, "summary": err_text}, True
+
+    async def _finalize_build_turn(
+        self,
+        order: ValidatedBuildOrder,
+        turn: _TurnOutcome,
+    ) -> tuple[DelegationResult, bool]:
+        """Run verification, archival, and summary capping for a completed/stopped build turn."""
+        if turn.timed_out:
+            status: Literal[
+                "completed",
+                "failed",
+                "scope_violation",
+                "verification_failed",
+                "timeout",
+                "aborted",
+                "needs_input",
+            ] = "timeout"
+            ver_result = VerificationResult(command=order.verification.command, skipped=True)
+        elif not turn.scope.passed:
+            status = "scope_violation"
+            ver_result = VerificationResult(command=order.verification.command, skipped=True)
+        elif turn.guard.is_interrupted:
+            status = "aborted"
+            ver_result = VerificationResult(command=order.verification.command, skipped=True)
+        elif turn.guard.error_message and not turn.scope.files_changed:
+            status = "failed"
+            ver_result = VerificationResult(command=order.verification.command, skipped=True)
+        else:
+            ver_result = await run_verification(
+                order.repo_root,
+                order.verification.command,
+                timeout_s=order.verification.timeout_s,
+                max_output_chars=order.limits.max_output_chars,
+            )
+            status = "completed" if ver_result.exit_code == 0 else "verification_failed"
+
+        ver_result = ver_result.model_copy(
+            update={"output_tail": sanitize_text(ver_result.output_tail, turn.secrets)}
+        )
+
+        prelim = turn.guard.build_summary(
+            messages=turn.messages,
+            since_ts=turn.since_ts,
+            session_meta=turn.session_meta,
+        )
+        summary_prefix = self._status_prefix(
+            status,
+            wall_clock_s=order.limits.wall_clock_s,
+            scope_violations=turn.scope.violations,
+        )
+
+        artifact_path = await archive_session_turn(
+            repo_root=order.repo_root,
+            archive_dir=self.config.archive_dir,
+            session_id=turn.session_id,
+            status=status,
+            objective=order.objective,
+            authorized_files=[*order.modify, *order.create],
+            files_changed=turn.scope.files_changed,
+            scope_violations=turn.scope.violations,
+            verification=ver_result,
+            token_usage=prelim.token_usage,
+            tool_trace=prelim.tool_trace,
+            summary=summary_prefix + prelim.summary,
+            messages=turn.messages,
+            session_meta=turn.session_meta,
+            extra_secrets=turn.secrets,
+        )
+
+        final_capture, combined_summary = self._finalize_summary(
+            guard=turn.guard,
+            messages=turn.messages,
+            since_ts=turn.since_ts,
+            session_meta=turn.session_meta,
+            summary_prefix=summary_prefix,
+            status=status,
+            model=order.model,
+            secrets=turn.secrets,
+            max_output_chars=order.limits.max_output_chars,
+            artifact_path=artifact_path,
+        )
+
+        result = DelegationResult(
+            status=status,
+            session_id=turn.session_id,
+            files_changed=turn.scope.files_changed,
+            scope_violations=turn.scope.violations,
+            verification_results=ver_result,
+            token_usage=final_capture.token_usage,
+            summary=combined_summary,
+            artifact_path=artifact_path,
+        )
+        return result, (status != "completed")
+
+    async def _finalize_discover_turn(
+        self,
+        order: ValidatedDiscoverOrder,
+        turn: _TurnOutcome,
+    ) -> tuple[DiscoveryResult, bool]:
+        """Run archival and summary capping for a completed/stopped discovery turn."""
+        if turn.timed_out:
+            status: Literal[
+                "completed",
+                "failed",
+                "scope_violation",
+                "timeout",
+                "aborted",
+                "needs_input",
+            ] = "timeout"
+        elif not turn.scope.passed:
+            status = "scope_violation"
+        elif turn.guard.is_interrupted:
+            status = "aborted"
+        elif turn.guard.error_message:
+            status = "failed"
+        else:
+            status = "completed"
+
+        prelim = turn.guard.build_summary(
+            messages=turn.messages,
+            since_ts=turn.since_ts,
+            session_meta=turn.session_meta,
+        )
+        prefix = self._status_prefix(
+            status,
+            wall_clock_s=order.limits.wall_clock_s,
+            scope_violations=turn.scope.violations,
+            read_only=True,
+        )
+
+        artifact_path = await archive_discovery_turn(
+            repo_root=order.repo_root,
+            archive_dir=self.config.archive_dir,
+            session_id=turn.session_id,
+            status=status,
+            objective=order.objective,
+            read_only_hints=order.read_only,
+            files_changed=turn.scope.files_changed,
+            scope_violations=turn.scope.violations,
+            token_usage=prelim.token_usage,
+            tool_trace=prelim.tool_trace,
+            summary=prefix + prelim.summary,
+            messages=turn.messages,
+            session_meta=turn.session_meta,
+            extra_secrets=turn.secrets,
+        )
+
+        final_capture, disc_summary = self._finalize_summary(
+            guard=turn.guard,
+            messages=turn.messages,
+            since_ts=turn.since_ts,
+            session_meta=turn.session_meta,
+            summary_prefix=prefix,
+            status=status,
+            model=order.model,
+            secrets=turn.secrets,
+            max_output_chars=order.limits.max_output_chars,
+            artifact_path=artifact_path,
+        )
+        result = DiscoveryResult(
+            status=status,
+            session_id=turn.session_id,
+            files_changed=turn.scope.files_changed,
+            scope_violations=turn.scope.violations,
+            token_usage=final_capture.token_usage,
+            summary=disc_summary,
+            artifact_path=artifact_path,
+        )
+        return result, (status != "completed")
+
     @staticmethod
     def _status_prefix(
         status: str,
@@ -593,6 +881,7 @@ class DelegationService:
         limits: LimitsSpec,
         authorized_paths: list[str],
         on_progress: ProgressCallback | None,
+        on_interaction: InteractionCallback | None = None,
     ) -> _TurnOutcome:
         """Ensure the daemon, stream one turn, and capture scope/telemetry state."""
         await self.daemon.ensure_running(repo_root)
@@ -609,15 +898,37 @@ class DelegationService:
             max_output_chars=limits.max_output_chars,
             extra_secrets=secrets,
         )
-        timed_out, since_ts = await self._run_turn_streamed(
+        raw_stream_res = await self._run_turn_streamed(
             session_id=active_session_id,
             prompt_text=prompt_text,
             model=model,
-            wall_clock_s=limits.wall_clock_s,
+            wall_clock_s=float(limits.wall_clock_s),
             repo_root=repo_root,
             guard=guard,
             on_progress=on_progress,
+            on_interaction=on_interaction,
         )
+        if len(raw_stream_res) == 2:
+            timed_out, since_ts = raw_stream_res  # type: ignore[misc]
+            pending_interaction: PendingInteraction | None = None
+            remaining_s = 0.0
+        else:
+            timed_out, since_ts, pending_interaction, remaining_s = raw_stream_res
+
+        if pending_interaction is not None:
+            return _TurnOutcome(
+                session_id=active_session_id,
+                since_ts=since_ts,
+                timed_out=False,
+                scope=ScopeCheckOutcome(files_changed=[], violations=[]),
+                messages=[],
+                session_meta={},
+                guard=guard,
+                secrets=secrets,
+                pre_snapshot=pre_snapshot,
+                pending_interaction=pending_interaction,
+                remaining_wall_clock_s=remaining_s,
+            )
 
         post_snapshot = await snapshot_working_tree(repo_root)
         scope = evaluate_scope(
@@ -635,20 +946,66 @@ class DelegationService:
             session_meta=session_meta,
             guard=guard,
             secrets=secrets,
+            pre_snapshot=pre_snapshot,
+            pending_interaction=None,
+            remaining_wall_clock_s=remaining_s,
         )
+
+    async def _dispatch_interaction_reply(
+        self,
+        *,
+        session_id: str,
+        interaction: PendingInteraction,
+        on_interaction: InteractionCallback,
+        repo_root: Path,
+        guard: TokenGuard,
+    ) -> tuple[bool, float]:
+        """Forward a pending interaction via `on_interaction`, returning `(handled, wait_elapsed_s)`."""
+        wait_started_at = time.monotonic()
+        resolution = await on_interaction(interaction)
+        wait_elapsed = time.monotonic() - wait_started_at
+        if not resolution.handled:
+            return False, wait_elapsed
+
+        guard.mark_interaction_resolved(interaction.kind, interaction.request_id)
+        if interaction.kind == "permission":
+            await self.client.reply_permission(
+                session_id,
+                interaction.request_id,
+                resolution.decision or "reject",
+                message=resolution.message,
+                directory=repo_root,
+            )
+        elif resolution.action == "accept":
+            try:
+                await self.client.reply_form(
+                    session_id,
+                    interaction.request_id,
+                    resolution.answer or {},
+                    directory=repo_root,
+                )
+            except OpenCodeHTTPError as exc:
+                if exc.status_code not in {404, 409}:
+                    raise
+        else:
+            with contextlib.suppress(OpenCodeHTTPError):
+                await self.client.cancel_form(session_id, interaction.request_id, directory=repo_root)
+        return True, wait_elapsed
 
     async def _run_turn_streamed(
         self,
         *,
         session_id: str,
-        prompt_text: str,
+        prompt_text: str | None,
         model: ModelSpec,
-        wall_clock_s: int,
+        wall_clock_s: float,
         repo_root: Path,
         guard: TokenGuard,
         on_progress: ProgressCallback | None,
-    ) -> tuple[bool, int]:
-        """Connect SSE, send prompt, emit quiet heartbeats, and wait with error-aware poll fallback."""
+        on_interaction: InteractionCallback | None = None,
+        initial_since_ts: int | None = None,
+    ) -> tuple[bool, int, PendingInteraction | None, float]:
+        """Connect SSE, send prompt (when provided), handle interactions, and wait with poll fallback."""
         connected_evt = asyncio.Event()
         stream_done = asyncio.Event()
         sse_ended_evt = asyncio.Event()
@@ -678,39 +1035,63 @@ class DelegationService:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(connected_evt.wait(), timeout=1.0)
 
-            effective_variant = None if model.variant == "default" else model.variant
-            if model.provider and model.id:
-                await self.client.switch_model(
-                    session_id,
-                    provider=model.provider,
-                    model_id=model.id,
-                    variant=effective_variant,
-                    directory=repo_root,
-                )
-
             turn_started_at = time.monotonic()
-            since_ts = int(time.time() * 1000)
-            prompt_task = asyncio.create_task(
-                self.client.send_prompt(
-                    session_id,
-                    prompt_text,
-                    provider=model.provider,
-                    model_id=model.id,
-                    variant=effective_variant,
-                    directory=repo_root,
-                    timeout=float(wall_clock_s),
+            since_ts = initial_since_ts if initial_since_ts is not None else int(time.time() * 1000)
+
+            if prompt_text is not None:
+                effective_variant = None if model.variant == "default" else model.variant
+                if model.provider and model.id:
+                    await self.client.switch_model(
+                        session_id,
+                        provider=model.provider,
+                        model_id=model.id,
+                        variant=effective_variant,
+                        directory=repo_root,
+                    )
+
+                prompt_task = asyncio.create_task(
+                    self.client.send_prompt(
+                        session_id,
+                        prompt_text,
+                        provider=model.provider,
+                        model_id=model.id,
+                        variant=effective_variant,
+                        directory=repo_root,
+                        timeout=float(wall_clock_s),
+                    )
                 )
-            )
-            prompt_checked = False
+                prompt_checked = False
+            else:
+                prompt_checked = True
+
             last_heartbeat_at = turn_started_at
             last_poll_at = turn_started_at
-            deadline = turn_started_at + wall_clock_s
+            deadline = turn_started_at + float(wall_clock_s)
 
             while True:
-                if prompt_task.done() and not prompt_checked:
+                if prompt_task is not None and prompt_task.done() and not prompt_checked:
                     prompt_checked = True
                     prompt_resp = prompt_task.result()
                     since_ts = int((prompt_resp.get("time") or {}).get("created") or since_ts)
+
+                while not guard.interaction_queue.empty():
+                    interaction = guard.interaction_queue.get_nowait()
+                    if guard.is_interaction_resolved(interaction.kind, interaction.request_id):
+                        continue
+                    if on_interaction is None:
+                        return False, since_ts, interaction, max(1.0, deadline - time.monotonic())
+                    handled, wait_elapsed = await self._dispatch_interaction_reply(
+                        session_id=session_id,
+                        interaction=interaction,
+                        on_interaction=on_interaction,
+                        repo_root=repo_root,
+                        guard=guard,
+                    )
+                    # Pause wall_clock_s while waiting for user input.
+                    deadline += wait_elapsed
+                    last_heartbeat_at = time.monotonic()
+                    if not handled:
+                        return False, since_ts, interaction, max(1.0, deadline - time.monotonic())
 
                 if stream_done.is_set() or guard.is_idle:
                     break
@@ -720,7 +1101,7 @@ class DelegationService:
                 if remaining <= 0:
                     with contextlib.suppress(Exception):
                         await self.client.abort_session(session_id, directory=repo_root)
-                    return True, since_ts
+                    return True, since_ts, None, 0.0
 
                 if on_progress is not None:
                     last_activity = max(guard.last_event_at, last_heartbeat_at)
@@ -737,6 +1118,8 @@ class DelegationService:
                     last_poll_at = now
                     if await self._poll_session_state(session_id, since_ts, repo_root, guard):
                         break
+                    if not guard.interaction_queue.empty():
+                        continue
 
                 next_poll_in = max(0.01, poll_interval - (time.monotonic() - last_poll_at))
                 wait_slice = min(remaining, next_poll_in)
@@ -745,8 +1128,12 @@ class DelegationService:
                     next_hb_in = max(0.01, self.heartbeat_interval_s - (time.monotonic() - last_activity))
                     wait_slice = min(wait_slice, next_hb_in)
 
-                waiters: list[asyncio.Task[Any]] = [asyncio.create_task(stream_done.wait())]
-                if not prompt_checked:
+                interaction_waiter = asyncio.create_task(guard.interaction_queue.get())
+                waiters: list[asyncio.Task[Any]] = [
+                    asyncio.create_task(stream_done.wait()),
+                    interaction_waiter,
+                ]
+                if prompt_task is not None and not prompt_checked:
                     waiters.append(prompt_task)
                 if not sse_ended_evt.is_set():
                     waiters.append(asyncio.create_task(sse_ended_evt.wait()))
@@ -761,12 +1148,19 @@ class DelegationService:
                         task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
+                dequeued_interaction: PendingInteraction | None = None
                 for task in done:
-                    if task is not prompt_task:
+                    if task is interaction_waiter:
+                        with contextlib.suppress(asyncio.CancelledError):
+                            dequeued_interaction = task.result()
+                    elif task is not prompt_task:
                         with contextlib.suppress(asyncio.CancelledError):
                             await task
 
-            if not prompt_checked:
+                if dequeued_interaction is not None:
+                    guard.interaction_queue.put_nowait(dequeued_interaction)
+
+            if prompt_task is not None and not prompt_checked:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(asyncio.shield(prompt_task), timeout=0.1)
                 if prompt_task.done():
@@ -774,7 +1168,7 @@ class DelegationService:
                     prompt_resp = prompt_task.result()
                     since_ts = int((prompt_resp.get("time") or {}).get("created") or since_ts)
 
-            return False, since_ts
+            return False, since_ts, None, max(0.0, deadline - time.monotonic())
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await asyncio.shield(self.client.abort_session(session_id, directory=repo_root))
@@ -818,6 +1212,38 @@ class DelegationService:
             if sess_err:
                 guard.record_error(sess_err)
                 return True
+
+        with contextlib.suppress(OpenCodeHTTPError):
+            perms = await self.client.list_permissions(
+                session_id,
+                directory=repo_root,
+                verify_health=False,
+                retry_on_disconnect=False,
+            )
+            for item in perms:
+                interaction = parse_permission_interaction(
+                    item,
+                    fallback_session_id=session_id,
+                    extra_secrets=guard.extra_secrets,
+                )
+                if interaction is not None:
+                    guard.enqueue_interaction(interaction)
+
+        with contextlib.suppress(OpenCodeHTTPError):
+            forms = await self.client.list_forms(
+                session_id,
+                directory=repo_root,
+                verify_health=False,
+                retry_on_disconnect=False,
+            )
+            for item in forms:
+                interaction = parse_form_interaction(
+                    item,
+                    fallback_session_id=session_id,
+                    extra_secrets=guard.extra_secrets,
+                )
+                if interaction is not None:
+                    guard.enqueue_interaction(interaction)
 
         try:
             messages = await self.client.get_messages(

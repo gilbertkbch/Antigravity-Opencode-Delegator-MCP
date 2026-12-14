@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -70,12 +70,35 @@ class TokenUsage(BaseModel):
     cost_usd: float = Field(default=0.0, ge=0.0)
 
 
+class PendingInteraction(BaseModel):
+    """Normalized OpenCode permission or form interaction awaiting user input."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["permission", "form"]
+    request_id: str
+    session_id: str
+    title: str
+    action: str | None = None
+    resources: list[str] = Field(default_factory=list)
+    message: str | None = None
+    fields: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class DelegationResult(BaseModel):
     """Structured JSON output for `delegate_build`."""
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["completed", "failed", "scope_violation", "verification_failed", "timeout", "aborted"]
+    status: Literal[
+        "completed",
+        "failed",
+        "scope_violation",
+        "verification_failed",
+        "timeout",
+        "aborted",
+        "needs_input",
+    ]
     session_id: str
     files_changed: list[str] = Field(default_factory=list)
     scope_violations: list[str] = Field(default_factory=list)
@@ -83,6 +106,7 @@ class DelegationResult(BaseModel):
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     summary: str
     artifact_path: str = ""
+    pending_interaction: PendingInteraction | None = None
 
 
 class DiscoveryResult(BaseModel):
@@ -90,13 +114,21 @@ class DiscoveryResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["completed", "failed", "scope_violation", "timeout", "aborted"]
+    status: Literal[
+        "completed",
+        "failed",
+        "scope_violation",
+        "timeout",
+        "aborted",
+        "needs_input",
+    ]
     session_id: str
     files_changed: list[str] = Field(default_factory=list)
     scope_violations: list[str] = Field(default_factory=list)
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
     summary: str
     artifact_path: str = ""
+    pending_interaction: PendingInteraction | None = None
 
 
 class ModelInfo(BaseModel):

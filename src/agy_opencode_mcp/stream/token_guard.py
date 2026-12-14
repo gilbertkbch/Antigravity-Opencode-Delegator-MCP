@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..contract.models import TokenUsage
+from ..contract.models import PendingInteraction, TokenUsage
+from .interactions import parse_form_interaction, parse_permission_interaction
 from .sanitize import sanitize_text
 
 ProgressCallback = Callable[[float, str], Awaitable[None]]
@@ -38,6 +40,9 @@ def _extract_session_id(event: dict[str, Any]) -> str | None:
             info = sub.get("info")
             if isinstance(info, dict) and isinstance(info.get("sessionID"), str):
                 return info["sessionID"]
+            form = sub.get("form")
+            if isinstance(form, dict) and isinstance(form.get("sessionID"), str):
+                return form["sessionID"]
     return None
 
 
@@ -91,6 +96,32 @@ class TokenGuard:
     _is_idle: bool = False
     _interrupted: bool = False
     _error_message: str | None = None
+    _interaction_queue: asyncio.Queue[PendingInteraction] = field(default_factory=asyncio.Queue)
+    _seen_interactions: set[tuple[str, str]] = field(default_factory=set)
+    _resolved_interactions: set[tuple[str, str]] = field(default_factory=set)
+
+    @property
+    def interaction_queue(self) -> asyncio.Queue[PendingInteraction]:
+        """Queue of pending OpenCode permission/form interactions for this session."""
+        return self._interaction_queue
+
+    def enqueue_interaction(self, interaction: PendingInteraction) -> bool:
+        """Enqueue a pending interaction once per `(kind, request_id)`."""
+        key = (interaction.kind, interaction.request_id)
+        if key in self._seen_interactions or key in self._resolved_interactions:
+            return False
+        self._seen_interactions.add(key)
+        self._interaction_queue.put_nowait(interaction)
+        return True
+
+    def mark_interaction_resolved(self, kind: str, request_id: str) -> None:
+        """Record that an interaction was answered or cancelled."""
+        if request_id:
+            self._resolved_interactions.add((kind, request_id))
+
+    def is_interaction_resolved(self, kind: str, request_id: str) -> bool:
+        """Whether `(kind, request_id)` has already been answered or cancelled."""
+        return (kind, request_id) in self._resolved_interactions
 
     @property
     def is_idle(self) -> bool:
@@ -162,6 +193,36 @@ class TokenGuard:
         if evt_type == "session.execution.interrupted":
             self._interrupted = True
             self._is_idle = True
+            return
+
+        if evt_type == "permission.asked":
+            interaction = parse_permission_interaction(
+                data,
+                fallback_session_id=self.session_id,
+                extra_secrets=self.extra_secrets,
+            )
+            if interaction is not None and self.enqueue_interaction(interaction):
+                await self._maybe_emit_progress(f"-> [permission] {interaction.title}", on_progress)
+            return
+
+        if evt_type == "permission.replied":
+            req_id = str(data.get("requestID") or data.get("id") or "").strip()
+            self.mark_interaction_resolved("permission", req_id)
+            return
+
+        if evt_type == "form.created":
+            interaction = parse_form_interaction(
+                data,
+                fallback_session_id=self.session_id,
+                extra_secrets=self.extra_secrets,
+            )
+            if interaction is not None and self.enqueue_interaction(interaction):
+                await self._maybe_emit_progress(f"-> [form] {interaction.title}", on_progress)
+            return
+
+        if evt_type in {"form.replied", "form.cancelled"}:
+            form_id = str(data.get("id") or "").strip()
+            self.mark_interaction_resolved("form", form_id)
             return
 
         # Handle live part updates without buffering large tool outputs into summary.

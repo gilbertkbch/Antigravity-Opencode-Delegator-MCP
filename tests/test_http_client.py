@@ -260,3 +260,40 @@ async def test_http_client_get_session_no_verify_health_and_no_restart_on_discon
     assert ensure_flags == [False]
     assert restarts == 0
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_permission_form_and_session_permissions(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    seen: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append((request.method, request.url.path, body))
+        if request.url.path == "/api/session" and request.method == "POST":
+            return httpx.Response(200, json={"data": {"id": "ses_perm1"}})
+        if request.url.path == "/api/session/ses_perm1/permission" and request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "perm_1", "sessionID": "ses_perm1", "action": "shell", "resources": ["pytest"]}]})
+        if request.url.path == "/api/session/ses_perm1/form" and request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "frm_1", "sessionID": "ses_perm1", "title": "Confirm", "fields": []}]})
+        return httpx.Response(200, json={"ok": True})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    await client.create_session(
+        title="t",
+        directory=tmp_path,
+        permissions=[{"action": "read", "resource": "*", "effect": "allow"}],
+    )
+    perms = await client.list_permissions("ses_perm1", directory=tmp_path)
+    assert len(perms) == 1 and perms[0]["id"] == "perm_1"
+    await client.reply_permission("ses_perm1", "perm_1", "once", message="ok", directory=tmp_path)
+    forms = await client.list_forms("ses_perm1", directory=tmp_path)
+    assert len(forms) == 1 and forms[0]["id"] == "frm_1"
+    await client.reply_form("ses_perm1", "frm_1", {"confirm": True}, directory=tmp_path)
+    await client.cancel_form("ses_perm1", "frm_1", directory=tmp_path)
+
+    assert seen[0] == ("POST", "/api/session", {"title": "t", "permissions": [{"action": "read", "resource": "*", "effect": "allow"}]})
+    assert seen[2] == ("POST", "/api/session/ses_perm1/permission/perm_1/reply", {"decision": "once", "message": "ok"})
+    assert seen[4] == ("POST", "/api/session/ses_perm1/form/frm_1/reply", {"answer": {"confirm": True}})
+    assert seen[5] == ("DELETE", "/api/session/ses_perm1/form/frm_1", None)
+    await client.close()

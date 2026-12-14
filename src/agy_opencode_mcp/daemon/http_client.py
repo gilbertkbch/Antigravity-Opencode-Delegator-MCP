@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -145,10 +145,18 @@ class OpenCodeClient:
             return variants
         return []
 
-    async def create_session(self, title: str | None = None, directory: Path | None = None) -> dict[str, Any]:
+    async def create_session(
+        self,
+        title: str | None = None,
+        directory: Path | None = None,
+        *,
+        permissions: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if title:
             body["title"] = title
+        if permissions is not None:
+            body["permissions"] = permissions
         payload = await self._request("POST", "/api/session", directory=directory, json_body=body)
         data = self._unwrap_data(payload)
         if not isinstance(data, dict) or "id" not in data:
@@ -273,6 +281,93 @@ class OpenCodeClient:
             verify_health=False,
         )
         return True
+
+    async def list_permissions(
+        self,
+        session_id: str,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = False,
+        retry_on_disconnect: bool = False,
+    ) -> list[dict[str, Any]]:
+        payload = await self._request(
+            "GET",
+            f"/api/session/{session_id}/permission",
+            directory=directory,
+            verify_health=verify_health,
+            retry_on_disconnect=retry_on_disconnect,
+        )
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, list) else []
+
+    async def reply_permission(
+        self,
+        session_id: str,
+        request_id: str,
+        decision: Literal["once", "always", "reject"],
+        *,
+        message: str | None = None,
+        directory: Path | None = None,
+    ) -> Any:
+        body: dict[str, Any] = {"decision": decision}
+        if message is not None:
+            body["message"] = message
+        return await self._request(
+            "POST",
+            f"/api/session/{session_id}/permission/{request_id}/reply",
+            directory=directory,
+            json_body=body,
+            retry_on_disconnect=False,
+            verify_health=False,
+        )
+
+    async def list_forms(
+        self,
+        session_id: str,
+        directory: Path | None = None,
+        *,
+        verify_health: bool = False,
+        retry_on_disconnect: bool = False,
+    ) -> list[dict[str, Any]]:
+        payload = await self._request(
+            "GET",
+            f"/api/session/{session_id}/form",
+            directory=directory,
+            verify_health=verify_health,
+            retry_on_disconnect=retry_on_disconnect,
+        )
+        data = self._unwrap_data(payload)
+        return data if isinstance(data, list) else []
+
+    async def reply_form(
+        self,
+        session_id: str,
+        form_id: str,
+        answer: dict[str, Any],
+        directory: Path | None = None,
+    ) -> Any:
+        return await self._request(
+            "POST",
+            f"/api/session/{session_id}/form/{form_id}/reply",
+            directory=directory,
+            json_body={"answer": answer},
+            retry_on_disconnect=False,
+            verify_health=False,
+        )
+
+    async def cancel_form(
+        self,
+        session_id: str,
+        form_id: str,
+        directory: Path | None = None,
+    ) -> Any:
+        return await self._request(
+            "DELETE",
+            f"/api/session/{session_id}/form/{form_id}",
+            directory=directory,
+            retry_on_disconnect=False,
+            verify_health=False,
+        )
 
     async def stream_events(self, directory: Path | None = None) -> AsyncIterator[dict[str, Any]]:
         """Yield parsed JSON event objects from OpenCode's SSE `/api/event` endpoint."""

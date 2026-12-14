@@ -278,7 +278,7 @@ async def test_pipeline_discovery_read_only_enforced(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_server_registers_4_tools_and_returns_structured_errors(tmp_path: Path) -> None:
+async def test_mcp_server_registers_5_tools_and_returns_structured_errors(tmp_path: Path) -> None:
     _init_repo(tmp_path)
     server = create_server(ServerConfig.from_env(tmp_path))
     tools = await server.list_tools()
@@ -287,6 +287,7 @@ async def test_mcp_server_registers_4_tools_and_returns_structured_errors(tmp_pa
         "delegate_discover",
         "opencode_list_models",
         "opencode_server_control",
+        "opencode_reply_interaction",
     ]
 
     # Boundary validation error surfaces as isError=True with structuredContent
