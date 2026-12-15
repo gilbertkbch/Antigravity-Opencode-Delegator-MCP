@@ -3,7 +3,7 @@
 <h1>AGY-OpenCode Delegation MCP</h1>
 <h2>AGY command: /opencode-delegate</h2>
 
-<h3><em>Cut Antigravity Tokens Usage by Deletegting to Opencode Executor</em></h3>
+<h3><em>Cut Antigravity Tokens Usage by Delegating to Opencode Executor</em></h3>
 <h3><em>Added Executor Scope &amp; Token Governance</em></h3>
 
 <p>
