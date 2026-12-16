@@ -44,8 +44,8 @@ class LimitsSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_output_chars: int = Field(default=5000, ge=500, le=20000, description="Hard character cap for summary.")
-    wall_clock_s: int = Field(default=900, ge=30, le=7200, description="Hard wall-clock abort timeout in seconds.")
+    max_output_chars: int = Field(default=10000, ge=500, le=20000, description="Hard character cap for summary.")
+    wall_clock_s: int = Field(default=1200, ge=30, le=7200, description="Hard wall-clock abort timeout in seconds.")
 
 
 class VerificationResult(BaseModel):

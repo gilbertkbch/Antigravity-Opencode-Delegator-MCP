@@ -113,7 +113,7 @@ flowchart TB
   - Spawns and monitors a persistent `opencode serve --port 0 --hostname 127.0.0.1` daemon on an ephemeral OS-assigned port.
   - Keeps OpenCode's ephemeral `Basic` auth password in memory only.
 - **Output Governance (`src/agy_opencode_mcp/stream/`, `session/`)**
-  - Streams `/api/event` SSE through `TokenGuard`: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is set, forwards OpenCode `permission.asked` / `form.created` interactions to Antigravity (via MCP Elicitation or `needs_input` + `opencode_reply_interaction` pause/resume while pausing `wall_clock_s`), redacts secrets, and enforces `max_output_chars` (default `5000`).
+  - Streams `/api/event` SSE through `TokenGuard`: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is set, forwards OpenCode `permission.asked` / `form.created` interactions to Antigravity (via MCP Elicitation or `needs_input` + `opencode_reply_interaction` pause/resume while pausing `wall_clock_s`), redacts secrets, and enforces `max_output_chars` (default `10000`).
   - Returns structured JSON (`{status, session_id, files_changed, scope_violations, verification_results, token_usage, summary, artifact_path}`) and archives full transcripts, tool calls, cost, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
 
 </details>
@@ -219,9 +219,9 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `OPENCODE_AUTO_SERVE` | `true` | Auto-spawn daemon (up to 3 attempts with backoff). When `false`, reuse an existing daemon for the same directory or fail fast; start manually via `opencode_server_control` `restart`. |
 | `OPENCODE_DEFAULT_PROVIDER` | `opencode` | Default provider ID when `model` is omitted. |
 | `OPENCODE_DEFAULT_MODEL` | `deepseek-v4.1-flash-free` | Default model ID (`opencode/deepseek-v4.1-flash-free`). On rate limit or model error, the agent calls `opencode_list_models` and asks before switching to a paid or alternative model. |
-| `DELEGATION_MAX_OUTPUT_CHARS` | `5000` | Default Token Guard character cap for `summary`. |
+| `DELEGATION_MAX_OUTPUT_CHARS` | `10000` | Default Token Guard character cap for `summary`. |
 | `DELEGATION_MAX_OUTPUT_CHARS_CEILING` | `20000` | Maximum allowed per-request `max_output_chars`. |
-| `DELEGATION_WALL_CLOCK_S` | `900` | Default turn abort timeout (seconds). |
+| `DELEGATION_WALL_CLOCK_S` | `1200` | Default turn abort timeout (seconds). |
 | `DELEGATION_WALL_CLOCK_S_CEILING` | `7200` | Maximum allowed per-request `wall_clock_s`. |
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
 | `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
