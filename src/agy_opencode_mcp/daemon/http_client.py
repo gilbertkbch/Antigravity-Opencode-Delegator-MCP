@@ -12,6 +12,13 @@ import httpx
 from .manager import DaemonManager
 
 
+def extract_model_identity(entry: dict[str, Any]) -> tuple[str, str]:
+    """Return `(provider, model_id)` from a model entry using known field aliases."""
+    provider = str(entry.get("providerID") or entry.get("provider") or "")
+    model_id = str(entry.get("modelID") or entry.get("id") or "")
+    return provider, model_id
+
+
 class OpenCodeHTTPError(RuntimeError):
     """Raised when the OpenCode HTTP API returns an error status."""
 
@@ -47,6 +54,37 @@ class OpenCodeClient:
             await self._client.aclose()
             self._client = None
 
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None,
+        timeout: float | httpx.Timeout | None,
+    ) -> httpx.Response:
+        return await self._get_client().request(
+            method,
+            f"{self.daemon.base_url}{path}",
+            headers={"Authorization": self.daemon.credentials.auth_header()},
+            json=json_body,
+            timeout=timeout,
+        )
+
+    @staticmethod
+    def _decode_response(resp: httpx.Response) -> Any:
+        if resp.status_code >= 400:
+            msg = resp.text[:400]
+            try:
+                parsed = resp.json()
+                if isinstance(parsed, dict) and parsed.get("message"):
+                    msg = str(parsed["message"])
+            except ValueError:
+                pass
+            raise OpenCodeHTTPError(resp.status_code, msg, resp.text)
+        if resp.status_code == 204 or not resp.content:
+            return None
+        return resp.json()
+
     async def _request(
         self,
         method: str,
@@ -58,43 +96,18 @@ class OpenCodeClient:
         retry_on_disconnect: bool = True,
         verify_health: bool = True,
     ) -> Any:
-        if verify_health:
-            await self.daemon.ensure_running(directory)
-        else:
-            await self.daemon.ensure_running(directory, verify_health=False)
+        await self.daemon.ensure_running(directory, verify_health=verify_health)
         attempts = 2 if retry_on_disconnect else 1
 
         for attempt in range(attempts):
-            client = self._get_client()
-            url = f"{self.daemon.base_url}{path}"
-            headers = {"Authorization": self.daemon.credentials.auth_header()}
             try:
-                resp = await client.request(
-                    method,
-                    url,
-                    headers=headers,
-                    json=json_body,
-                    timeout=timeout,
-                )
+                resp = await self._send(method, path, json_body=json_body, timeout=timeout)
             except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
                 if attempt == 0 and retry_on_disconnect:
                     await self.daemon.restart(directory)
                     continue
                 raise OpenCodeHTTPError(503, f"Connection to OpenCode daemon failed: {exc}") from exc
-
-            if resp.status_code >= 400:
-                msg = resp.text[:400]
-                try:
-                    parsed = resp.json()
-                    if isinstance(parsed, dict) and parsed.get("message"):
-                        msg = str(parsed["message"])
-                except ValueError:
-                    pass
-                raise OpenCodeHTTPError(resp.status_code, msg, resp.text)
-
-            if resp.status_code == 204 or not resp.content:
-                return None
-            return resp.json()
+            return self._decode_response(resp)
 
         raise OpenCodeHTTPError(503, "Failed to reach OpenCode daemon")
 
@@ -104,14 +117,40 @@ class OpenCodeClient:
             return payload["data"]
         return payload
 
+    @classmethod
+    def _unwrap_dict(cls, payload: Any) -> dict[str, Any]:
+        data = cls._unwrap_data(payload)
+        return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def _unwrap_list(cls, payload: Any) -> list[dict[str, Any]]:
+        data = cls._unwrap_data(payload)
+        return data if isinstance(data, list) else []
+
     async def get_info(self, directory: Path | None = None) -> dict[str, Any]:
         payload = await self._request("GET", "/api/info", directory=directory)
-        return payload if isinstance(payload, dict) else {}
+        return self._unwrap_dict(payload)
 
     async def list_models(self, directory: Path | None = None) -> list[dict[str, Any]]:
         payload = await self._request("GET", "/api/model", directory=directory)
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, list) else []
+        return self._unwrap_list(payload)
+
+    @staticmethod
+    def _extract_variants(entry: dict[str, Any]) -> list[str]:
+        raw_variants: Any = entry.get("variants")
+        if raw_variants is None:
+            capabilities = entry.get("capabilities")
+            if isinstance(capabilities, dict):
+                raw_variants = capabilities.get("variants")
+        if not isinstance(raw_variants, list):
+            return []
+        variants: list[str] = []
+        for variant in raw_variants:
+            if isinstance(variant, str):
+                variants.append(variant)
+            elif isinstance(variant, dict) and variant.get("id"):
+                variants.append(str(variant["id"]))
+        return variants
 
     async def get_model_variants(
         self,
@@ -125,24 +164,9 @@ class OpenCodeClient:
         for entry in await self.list_models(directory=directory):
             if not isinstance(entry, dict):
                 continue
-            prov = str(entry.get("providerID") or entry.get("provider") or "")
-            mid = str(entry.get("modelID") or entry.get("id") or "")
-            if prov != provider or mid != model_id:
+            if extract_model_identity(entry) != (provider, model_id):
                 continue
-            raw_variants: Any = entry.get("variants")
-            if raw_variants is None:
-                capabilities = entry.get("capabilities")
-                if isinstance(capabilities, dict):
-                    raw_variants = capabilities.get("variants")
-            if not isinstance(raw_variants, list):
-                return []
-            variants: list[str] = []
-            for variant in raw_variants:
-                if isinstance(variant, str):
-                    variants.append(variant)
-                elif isinstance(variant, dict) and variant.get("id"):
-                    variants.append(str(variant["id"]))
-            return variants
+            return self._extract_variants(entry)
         return []
 
     async def create_session(
@@ -178,8 +202,7 @@ class OpenCodeClient:
             verify_health=verify_health,
             retry_on_disconnect=retry_on_disconnect,
         )
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, dict) else {}
+        return self._unwrap_dict(payload)
 
     async def get_messages(
         self,
@@ -196,8 +219,14 @@ class OpenCodeClient:
             verify_health=verify_health,
             retry_on_disconnect=retry_on_disconnect,
         )
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, list) else []
+        return self._unwrap_list(payload)
+
+    @staticmethod
+    def _normalized_variant(variant: str | None) -> str | None:
+        """Return a variant safe to send, mapping missing/'default' to None."""
+        if not variant or variant == "default":
+            return None
+        return variant
 
     async def switch_model(
         self,
@@ -210,16 +239,16 @@ class OpenCodeClient:
     ) -> dict[str, Any]:
         """Select the model (and optional reasoning variant) for an existing session."""
         model_obj: dict[str, str] = {"id": model_id, "providerID": provider}
-        if variant and variant != "default":
-            model_obj["variant"] = variant
+        normalized_variant = self._normalized_variant(variant)
+        if normalized_variant is not None:
+            model_obj["variant"] = normalized_variant
         payload = await self._request(
             "POST",
             f"/api/session/{session_id}/model",
             directory=directory,
             json_body={"model": model_obj},
         )
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, dict) else {}
+        return self._unwrap_dict(payload)
 
     async def send_prompt(
         self,
@@ -235,8 +264,9 @@ class OpenCodeClient:
         body: dict[str, Any] = {"text": text, "autoApprove": True}
         if provider and model_id:
             model_obj: dict[str, str] = {"providerID": provider, "modelID": model_id}
-            if variant:
-                model_obj["variant"] = variant
+            normalized_variant = self._normalized_variant(variant)
+            if normalized_variant is not None:
+                model_obj["variant"] = normalized_variant
             body["model"] = model_obj
         # Override the shared client's 120s read timeout so synchronous /prompt turns
         # can run up to the caller's wall_clock_s (or unbounded when timeout is None).
@@ -252,8 +282,7 @@ class OpenCodeClient:
             json_body=body,
             timeout=req_timeout,
         )
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, dict) else {}
+        return self._unwrap_dict(payload)
 
     async def abort_session(self, session_id: str, directory: Path | None = None) -> bool:
         try:
@@ -297,8 +326,7 @@ class OpenCodeClient:
             verify_health=verify_health,
             retry_on_disconnect=retry_on_disconnect,
         )
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, list) else []
+        return self._unwrap_list(payload)
 
     async def reply_permission(
         self,
@@ -336,8 +364,7 @@ class OpenCodeClient:
             verify_health=verify_health,
             retry_on_disconnect=retry_on_disconnect,
         )
-        data = self._unwrap_data(payload)
-        return data if isinstance(data, list) else []
+        return self._unwrap_list(payload)
 
     async def reply_form(
         self,

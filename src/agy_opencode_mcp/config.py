@@ -3,41 +3,43 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 from .state import default_state_file
 
 
 DEFAULT_PROVIDER = "opencode"
 DEFAULT_MODEL = "deepseek-v4.1-flash-free"
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+_NumberT = TypeVar("_NumberT", int, float)
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_value(name: str) -> str | None:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
-        return default
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return default
+        return None
+    return raw.strip()
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
+def _env_number(name: str, default: _NumberT, cast: Callable[[str], _NumberT]) -> _NumberT:
+    raw = _env_value(name)
+    if raw is None:
         return default
     try:
-        return float(raw.strip())
+        return cast(raw)
     except ValueError:
         return default
 
 
 def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
+    raw = _env_value(name)
+    if raw is None:
         return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return raw.lower() in _TRUTHY_VALUES
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,24 +81,24 @@ class ServerConfig:
             else default_state_file()
         )
         return cls(
-            opencode_bin=os.environ.get("OPENCODE_BIN") or None,
-            opencode_port=_env_int("OPENCODE_PORT", 0),
-            opencode_hostname=os.environ.get("OPENCODE_HOSTNAME", "127.0.0.1"),
+            opencode_bin=_env_value("OPENCODE_BIN"),
+            opencode_port=_env_number("OPENCODE_PORT", 0, int),
+            opencode_hostname=_env_value("OPENCODE_HOSTNAME") or "127.0.0.1",
             auto_serve=_env_bool("OPENCODE_AUTO_SERVE", True),
-            default_provider=os.environ.get("OPENCODE_DEFAULT_PROVIDER") or DEFAULT_PROVIDER,
-            default_model=os.environ.get("OPENCODE_DEFAULT_MODEL") or DEFAULT_MODEL,
-            max_output_chars=_env_int("DELEGATION_MAX_OUTPUT_CHARS", 10000),
-            max_output_chars_ceiling=_env_int("DELEGATION_MAX_OUTPUT_CHARS_CEILING", 20000),
-            wall_clock_s=_env_int("DELEGATION_WALL_CLOCK_S", 1200),
-            wall_clock_s_ceiling=_env_int("DELEGATION_WALL_CLOCK_S_CEILING", 7200),
-            archive_dir=os.environ.get("DELEGATION_ARCHIVE_DIR", ".agents"),
+            default_provider=_env_value("OPENCODE_DEFAULT_PROVIDER") or DEFAULT_PROVIDER,
+            default_model=_env_value("OPENCODE_DEFAULT_MODEL") or DEFAULT_MODEL,
+            max_output_chars=_env_number("DELEGATION_MAX_OUTPUT_CHARS", 10000, int),
+            max_output_chars_ceiling=_env_number("DELEGATION_MAX_OUTPUT_CHARS_CEILING", 20000, int),
+            wall_clock_s=_env_number("DELEGATION_WALL_CLOCK_S", 1200, int),
+            wall_clock_s_ceiling=_env_number("DELEGATION_WALL_CLOCK_S_CEILING", 7200, int),
+            archive_dir=_env_value("DELEGATION_ARCHIVE_DIR") or ".agents",
             default_directory=root,
             pid_file=pid_dir / ".opencode-serve.pid",
             state_file=state_file,
-            worker_shell=(os.environ.get("DELEGATION_WORKER_SHELL", "auto") or "auto").strip().lower(),
+            worker_shell=(_env_value("DELEGATION_WORKER_SHELL") or "auto").lower(),
             governor_enabled=_env_bool("DELEGATION_GOVERNOR_ENABLED", True),
-            soft_deadline_fraction=_env_float("DELEGATION_SOFT_DEADLINE_FRACTION", 0.8),
-            wrapup_reserve_s=_env_int("DELEGATION_WRAPUP_RESERVE_S", 90),
+            soft_deadline_fraction=_env_number("DELEGATION_SOFT_DEADLINE_FRACTION", 0.8, float),
+            wrapup_reserve_s=_env_number("DELEGATION_WRAPUP_RESERVE_S", 90, int),
         )
 
     @property

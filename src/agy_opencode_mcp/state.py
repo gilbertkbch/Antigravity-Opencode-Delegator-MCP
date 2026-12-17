@@ -55,24 +55,26 @@ class DelegatorState:
         return {"enabled": self.enabled}
 
 
-def read_delegator_enabled(state_file: Path) -> bool:
-    """Return the persisted enabled flag, defaulting to True when absent or invalid."""
-    path = Path(state_file)
-    raw: str | None = None
-    for attempt in range(3):
+def _read_text_with_retry(path: Path, *, attempts: int = 3) -> str | None:
+    """Read UTF-8 text, retrying transient PermissionError locks on Windows."""
+    for attempt in range(attempts):
         try:
-            raw = path.read_text(encoding="utf-8")
-            break
+            return path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return True
+            return None
         except PermissionError:
-            if attempt < 2:
+            if attempt < attempts - 1:
                 time.sleep(0.01)
                 continue
-            return True
+            return None
         except OSError:
-            return True
+            return None
+    return None
 
+
+def read_delegator_enabled(state_file: Path) -> bool:
+    """Return the persisted enabled flag, defaulting to True when absent or invalid."""
+    raw = _read_text_with_retry(Path(state_file))
     if raw is None or not raw.strip():
         return True
     try:
@@ -84,8 +86,8 @@ def read_delegator_enabled(state_file: Path) -> bool:
         if "enabled" not in payload:
             return True
         parsed = _coerce_bool(payload.get("enabled"))
-        return True if parsed is None else parsed
-    parsed = _coerce_bool(payload)
+    else:
+        parsed = _coerce_bool(payload)
     return True if parsed is None else parsed
 
 
@@ -136,7 +138,7 @@ def state_file_signature(state_file: Path) -> tuple[int, int, int] | None:
     return (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
 
 
-# Backwards-friendly aliases used by callers/tests.
+# Backwards-friendly aliases kept for existing callers.
 def load_delegator_state(state_file: Path) -> DelegatorState:
     return read_delegator_state(state_file)
 

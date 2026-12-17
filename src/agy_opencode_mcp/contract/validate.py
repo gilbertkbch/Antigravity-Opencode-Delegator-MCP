@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from ..config import ServerConfig
 from ..daemon.http_client import OpenCodeClient, OpenCodeHTTPError
@@ -26,10 +28,10 @@ class ValidatedBuildOrder:
     repo_root: Path
     objective: str
     session_id: str | None
-    modify: list[str]
-    create: list[str]
-    read_only: list[str]
-    invariants: list[str]
+    modify: Sequence[str]
+    create: Sequence[str]
+    read_only: Sequence[str]
+    invariants: Sequence[str]
     verification: VerificationSpec
     model: ModelSpec
     limits: LimitsSpec
@@ -42,9 +44,18 @@ class ValidatedDiscoverOrder:
     repo_root: Path
     objective: str
     session_id: str | None
-    read_only: list[str]
+    read_only: Sequence[str]
     model: ModelSpec
     limits: LimitsSpec
+
+
+@dataclass(frozen=True, slots=True)
+class _OrderSettings:
+    """Effective limits, model, and verified session shared by both order types."""
+
+    limits: LimitsSpec
+    model: ModelSpec
+    session_id: str | None
 
 
 def _validate_single_path(repo_root: Path, raw_path: str) -> str:
@@ -86,6 +97,16 @@ async def _validate_path_list(repo_root: Path, paths: list[str]) -> list[str]:
     return result
 
 
+def _default_model_spec(model: ModelSpec | None, config: ServerConfig) -> ModelSpec:
+    if model is None or (model.provider is None and model.id is None):
+        return ModelSpec(
+            provider=config.default_provider,
+            id=config.default_model,
+            variant=model.variant if model is not None else "default",
+        )
+    return model
+
+
 async def _resolve_model(
     model: ModelSpec | None,
     config: ServerConfig,
@@ -99,15 +120,7 @@ async def _resolve_model(
     advertises it, otherwise omit the variant in the HTTP payload. Capability lookup
     failures intentionally degrade to ``default`` and never fail the delegation.
     """
-    if model is None or (model.provider is None and model.id is None):
-        resolved = ModelSpec(
-            provider=config.default_provider,
-            id=config.default_model,
-            variant=model.variant if model is not None else "default",
-        )
-    else:
-        resolved = model
-
+    resolved = _default_model_spec(model, config)
     if resolved.variant not in (None, "default"):
         return resolved
 
@@ -154,6 +167,21 @@ async def _validate_objective_and_repo(
     return obj, repo_root
 
 
+def _ensure_session_directory_matches(session: Any, cleaned: str, repo_root: Path) -> None:
+    loc = session.get("location") if isinstance(session, dict) else None
+    sess_dir = loc.get("directory") if isinstance(loc, dict) else None
+    if not sess_dir:
+        return
+    try:
+        resolved_sess = Path(str(sess_dir)).resolve()
+        if resolved_sess != repo_root.resolve():
+            raise ValidationError(
+                f"session_id {cleaned!r} belongs to directory {resolved_sess}, not {repo_root.resolve()}."
+            )
+    except OSError:
+        pass
+
+
 async def _validate_session_handle(
     session_id: str | None,
     repo_root: Path,
@@ -174,18 +202,26 @@ async def _validate_session_handle(
             ) from exc
         raise ValidationError(f"Failed to verify session_id {cleaned!r}: {exc.message}") from exc
 
-    loc = session.get("location") if isinstance(session, dict) else None
-    sess_dir = loc.get("directory") if isinstance(loc, dict) else None
-    if sess_dir:
-        try:
-            resolved_sess = Path(str(sess_dir)).resolve()
-            if resolved_sess != repo_root.resolve():
-                raise ValidationError(
-                    f"session_id {cleaned!r} belongs to directory {resolved_sess}, not {repo_root.resolve()}."
-                )
-        except OSError:
-            pass
+    _ensure_session_directory_matches(session, cleaned, repo_root)
     return cleaned
+
+
+async def _resolve_order_settings(
+    *,
+    repo_root: Path,
+    session_id: str | None,
+    model: ModelSpec | None,
+    limits: LimitsSpec | None,
+    config: ServerConfig,
+    client: OpenCodeClient,
+) -> _OrderSettings:
+    eff_limits = _validate_limits(
+        limits or LimitsSpec(max_output_chars=config.max_output_chars, wall_clock_s=config.wall_clock_s),
+        config,
+    )
+    eff_model = await _resolve_model(model, config, client, repo_root)
+    verified_session = await _validate_session_handle(session_id, repo_root, client)
+    return _OrderSettings(limits=eff_limits, model=eff_model, session_id=verified_session)
 
 
 async def validate_build_order(
@@ -223,24 +259,25 @@ async def validate_build_order(
             "Use delegate_discover for read-only exploration."
         )
 
-    eff_limits = _validate_limits(
-        limits or LimitsSpec(max_output_chars=config.max_output_chars, wall_clock_s=config.wall_clock_s),
-        config,
+    settings = await _resolve_order_settings(
+        repo_root=repo_root,
+        session_id=session_id,
+        model=model,
+        limits=limits,
+        config=config,
+        client=client,
     )
-    eff_model = await _resolve_model(model, config, client, repo_root)
-    verified_session = await _validate_session_handle(session_id, repo_root, client)
-
     return ValidatedBuildOrder(
         repo_root=repo_root,
         objective=obj,
-        session_id=verified_session,
-        modify=modify,
-        create=create,
-        read_only=read_only,
-        invariants=[inv.strip() for inv in invariants if inv and inv.strip()],
+        session_id=settings.session_id,
+        modify=tuple(modify),
+        create=tuple(create),
+        read_only=tuple(read_only),
+        invariants=tuple(inv.strip() for inv in invariants if inv and inv.strip()),
         verification=VerificationSpec(command=cmd, timeout_s=verification.timeout_s),
-        model=eff_model,
-        limits=eff_limits,
+        model=settings.model,
+        limits=settings.limits,
     )
 
 
@@ -264,18 +301,19 @@ async def validate_discover_order(
     )
 
     norm_read_only = await _validate_path_list(repo_root, read_only)
-    eff_limits = _validate_limits(
-        limits or LimitsSpec(max_output_chars=config.max_output_chars, wall_clock_s=config.wall_clock_s),
-        config,
+    settings = await _resolve_order_settings(
+        repo_root=repo_root,
+        session_id=session_id,
+        model=model,
+        limits=limits,
+        config=config,
+        client=client,
     )
-    eff_model = await _resolve_model(model, config, client, repo_root)
-    verified_session = await _validate_session_handle(session_id, repo_root, client)
-
     return ValidatedDiscoverOrder(
         repo_root=repo_root,
         objective=obj,
-        session_id=verified_session,
-        read_only=norm_read_only,
-        model=eff_model,
-        limits=eff_limits,
+        session_id=settings.session_id,
+        read_only=tuple(norm_read_only),
+        model=settings.model,
+        limits=settings.limits,
     )

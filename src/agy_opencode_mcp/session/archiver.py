@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,14 +26,9 @@ def _coerce_int(value: Any) -> int | None:
     return int(numeric) if numeric is not None else None
 
 
-def _coerce_epoch(value: Any) -> float | None:
-    """Return `value` as a float epoch when it is a real numeric timestamp."""
-    return _coerce_float(value)
-
-
 def _format_iso_utc(value: Any) -> str | None:
     """Render an epoch timestamp (seconds or milliseconds) as an ISO-8601 UTC string."""
-    epoch = _coerce_epoch(value)
+    epoch = _coerce_float(value)
     if epoch is None:
         return None
     seconds = epoch / 1000.0 if epoch > 1e11 else epoch
@@ -78,7 +73,7 @@ def _format_turn_telemetry(telemetry: TurnTelemetry | None) -> str:
         f"recommend_fresh_session={'true' if telemetry.recommend_fresh_session else 'false'}, "
         f"worker_elapsed_s={telemetry.worker_elapsed_s:.1f}, "
         f"verification_elapsed_s={verification_elapsed}, "
-        f"wrapup={'true' if telemetry.wrapup else 'false'}"
+        f"wrapup={str(bool(telemetry.wrapup)).lower()}"
     )
 
 
@@ -115,7 +110,7 @@ def _message_created(msg: dict[str, Any]) -> float | None:
     time_obj = msg.get("time")
     if not isinstance(time_obj, dict):
         return None
-    return _coerce_epoch(time_obj.get("created"))
+    return _coerce_float(time_obj.get("created"))
 
 
 def _message_created_iso(msg: dict[str, Any]) -> str | None:
@@ -125,9 +120,68 @@ def _message_created_iso(msg: dict[str, Any]) -> str | None:
 def _order_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Filter non-idle messages and sort chronologically when every one has a numeric `time.created`."""
     filtered = [m for m in messages if isinstance(m, dict) and m.get("type") != "idle"]
-    if filtered and all(_message_created(m) is not None for m in filtered):
-        return sorted(filtered, key=lambda m: _message_created(m) or 0.0)
-    return filtered
+    stamped: list[tuple[float, dict[str, Any]]] = []
+    for msg in filtered:
+        created = _message_created(msg)
+        if created is None:
+            return filtered
+        stamped.append((created, msg))
+    stamped.sort(key=lambda pair: pair[0])
+    return [msg for _, msg in stamped]
+
+
+def _message_header(seq: int, msg: dict[str, Any], raw_type: str, extra_secrets: Iterable[str]) -> str:
+    mtype = sanitize_text(raw_type, extra_secrets)
+    msg_id = sanitize_text(str(msg.get("id", "?")), extra_secrets)
+    header = f"#### Message #{seq} `{msg_id}` ({mtype})"
+    created_iso = _message_created_iso(msg)
+    if created_iso:
+        header += f" — {sanitize_text(created_iso, extra_secrets)}"
+    tokens_text = _format_token_usage(msg.get("tokens"), msg.get("cost"))
+    if tokens_text:
+        header += f" — tokens: {sanitize_text(tokens_text, extra_secrets)}"
+    return header
+
+
+def _render_user_message(msg: dict[str, Any], extra_secrets: Iterable[str]) -> list[str]:
+    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+    # Real OpenCode user messages expose the prompt at the top level as `text`.
+    text = payload.get("text") or msg.get("text") or ""
+    if not text:
+        return []
+    return ["```text\n" + sanitize_text(str(text), extra_secrets) + "\n```"]
+
+
+def _render_tool_block(block: dict[str, Any], extra_secrets: Iterable[str]) -> list[str]:
+    tool_name = sanitize_text(str(block.get("tool") or block.get("name") or "tool"), extra_secrets)
+    state = block.get("state") if isinstance(block.get("state"), dict) else {}
+    status = sanitize_text(str(state.get("status", "done")), extra_secrets)
+    tool_line = f"- **Tool `{tool_name}`** (`{status}`)"
+    stamps = _iso_stamps(state.get("time"), ("start", "end"), extra_secrets)
+    stamps += _iso_stamps(block.get("time"), ("created", "ran", "completed"), extra_secrets)
+    if stamps:
+        tool_line += " — " + ", ".join(stamps)
+    lines = [tool_line]
+    if state.get("output"):
+        raw_out = sanitize_text(str(state["output"]), extra_secrets)
+        lines.append(f"  <details><summary>output</summary>\n\n```text\n{raw_out}\n```\n\n</details>")
+    return lines
+
+
+def _render_assistant_message(msg: dict[str, Any], extra_secrets: Iterable[str]) -> list[str]:
+    content = msg.get("content") if isinstance(msg.get("content"), list) else []
+    lines: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text" and block.get("text"):
+            lines.append(sanitize_text(str(block["text"]), extra_secrets))
+        elif btype == "tool":
+            lines.extend(_render_tool_block(block, extra_secrets))
+        elif btype == "reasoning" and block.get("text"):
+            lines.append(f"- _Reasoning:_ {sanitize_text(str(block['text'])[:500], extra_secrets)}")
+    return lines
 
 
 def _render_messages_markdown(messages: list[dict[str, Any]], extra_secrets: Iterable[str]) -> str:
@@ -136,58 +190,28 @@ def _render_messages_markdown(messages: list[dict[str, Any]], extra_secrets: Ite
     lines: list[str] = []
     for seq, msg in enumerate(_order_messages(messages), start=1):
         raw_type = str(msg.get("type", "unknown"))
-        mtype = sanitize_text(raw_type, extra_secrets)
-        msg_id = sanitize_text(str(msg.get("id", "?")), extra_secrets)
-        header = f"#### Message #{seq} `{msg_id}` ({mtype})"
-        created_iso = _message_created_iso(msg)
-        if created_iso:
-            header += f" — {sanitize_text(created_iso, extra_secrets)}"
-        tokens_text = _format_token_usage(msg.get("tokens"), msg.get("cost"))
-        if tokens_text:
-            header += f" — tokens: {sanitize_text(tokens_text, extra_secrets)}"
-        lines.append(header)
+        lines.append(_message_header(seq, msg, raw_type, extra_secrets))
         if raw_type == "user":
-            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
-            # Real OpenCode user messages expose the prompt at the top level as `text`.
-            text = payload.get("text") or msg.get("text") or ""
-            if text:
-                lines.append("```text\n" + sanitize_text(str(text), extra_secrets) + "\n```")
+            lines.extend(_render_user_message(msg, extra_secrets))
         elif raw_type == "assistant":
-            content = msg.get("content") if isinstance(msg.get("content"), list) else []
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "text" and block.get("text"):
-                    lines.append(sanitize_text(str(block["text"]), extra_secrets))
-                elif btype == "tool":
-                    tool_name = sanitize_text(str(block.get("tool") or block.get("name") or "tool"), extra_secrets)
-                    state = block.get("state") if isinstance(block.get("state"), dict) else {}
-                    status = sanitize_text(str(state.get("status", "done")), extra_secrets)
-                    tool_line = f"- **Tool `{tool_name}`** (`{status}`)"
-                    stamps = _iso_stamps(state.get("time"), ("start", "end"), extra_secrets)
-                    stamps += _iso_stamps(block.get("time"), ("created", "ran", "completed"), extra_secrets)
-                    if stamps:
-                        tool_line += " — " + ", ".join(stamps)
-                    lines.append(tool_line)
-                    if state.get("output"):
-                        raw_out = sanitize_text(str(state["output"]), extra_secrets)
-                        lines.append(f"  <details><summary>output</summary>\n\n```text\n{raw_out}\n```\n\n</details>")
-                elif btype == "reasoning" and block.get("text"):
-                    lines.append(f"- _Reasoning:_ {sanitize_text(str(block['text'])[:500], extra_secrets)}")
+            lines.extend(_render_assistant_message(msg, extra_secrets))
         else:
             lines.append("```json\n" + sanitize_text(json.dumps(msg, indent=2), extra_secrets) + "\n```")
         lines.append("")
     return "\n".join(lines)
 
 
-def _write_archive_sync(path: Path, content: str, *, append: bool) -> None:
+_TURN_SEPARATOR = "\n---\n\n"
+
+
+def _write_archive_sync(path: Path, header: str, content: str, *, append: bool) -> None:
+    """Write `header + content`, or append a `---`-separated turn when the archive already exists."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if append and path.is_file():
-        existing = path.read_text(encoding="utf-8")
-        path.write_text(existing.rstrip() + "\n\n---\n\n" + content, encoding="utf-8")
-    else:
-        path.write_text(content, encoding="utf-8")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(_TURN_SEPARATOR + content)
+        return
+    path.write_text(header + content, encoding="utf-8")
 
 
 def _rel_or_abs(repo_root: Path, path: Path) -> str:
@@ -195,6 +219,40 @@ def _rel_or_abs(repo_root: Path, path: Path) -> str:
         return path.resolve().relative_to(repo_root.resolve()).as_posix()
     except ValueError:
         return str(path)
+
+
+def _token_usage_block(token_usage: TokenUsage, telemetry: TurnTelemetry | None) -> str:
+    telemetry_line = _format_turn_telemetry(telemetry)
+    return (
+        f"**Token usage:** input={token_usage.input}, output={token_usage.output}, "
+        f"reasoning={token_usage.reasoning}, cost_usd=${token_usage.cost_usd:.6f}\n"
+        + (f"{telemetry_line}\n" if telemetry_line else "")
+    )
+
+
+def _audit_tail_sections(
+    *,
+    token_usage: TokenUsage,
+    telemetry: TurnTelemetry | None,
+    session_meta: dict[str, Any] | None,
+    extra_secrets: Iterable[str],
+    tool_trace: list[str],
+    summary: str,
+    messages: list[dict[str, Any]],
+    summary_heading: str,
+    pre_tool_sections: Sequence[str] = (),
+) -> list[str]:
+    """Compose the sections shared by session and discovery audit records."""
+    parts = [_token_usage_block(token_usage, telemetry)]
+    session_total = _format_session_total_tokens(session_meta, extra_secrets)
+    if session_total:
+        parts.append(session_total)
+    parts.extend(pre_tool_sections)
+    if tool_trace:
+        parts.append("### Tool Call Trace\n" + "\n".join(f"- `{t}`" for t in tool_trace) + "\n")
+    parts.append(f"### {summary_heading}\n" + sanitize_text(summary, extra_secrets) + "\n")
+    parts.append("### Full Session Transcript\n" + _render_messages_markdown(messages, extra_secrets))
+    return parts
 
 
 async def archive_session_turn(
@@ -219,11 +277,9 @@ async def archive_session_turn(
     """Append a turn audit record to `.agents/opencode/sessions/<session_id>.md`."""
     target = repo_root / archive_dir / "opencode" / "sessions" / f"{session_id}.md"
     now = dt.datetime.now(dt.timezone.utc).isoformat()
-    is_new = not target.is_file()
+    header = f"# OpenCode Session Audit: `{sanitize_text(session_id, extra_secrets)}`\n\n"
 
     parts: list[str] = []
-    if is_new:
-        parts.append(f"# OpenCode Session Audit: `{sanitize_text(session_id, extra_secrets)}`\n")
     parts.append(f"## Turn @ {sanitize_text(now, extra_secrets)} — Status: `{sanitize_text(status, extra_secrets)}`\n")
     parts.append(f"**Objective:** {sanitize_text(objective, extra_secrets)}\n")
     parts.append(f"**Authorized files:** `{authorized_files}`")
@@ -232,23 +288,30 @@ async def archive_session_turn(
     parts.append(
         f"**Verification:** `{verification.command}` | skipped=`{verification.skipped}` | exit=`{verification.exit_code}`"
     )
-    telemetry_line = _format_turn_telemetry(telemetry)
-    parts.append(
-        f"**Token usage:** input={token_usage.input}, output={token_usage.output}, "
-        f"reasoning={token_usage.reasoning}, cost_usd=${token_usage.cost_usd:.6f}\n"
-        + (f"{telemetry_line}\n" if telemetry_line else "")
+    verification_sections = (
+        [
+            "### Verification Output Tail\n```text\n"
+            + sanitize_text(verification.output_tail, extra_secrets)
+            + "\n```\n"
+        ]
+        if verification.output_tail
+        else []
     )
-    session_total = _format_session_total_tokens(session_meta, extra_secrets)
-    if session_total:
-        parts.append(session_total)
-    if verification.output_tail:
-        parts.append("### Verification Output Tail\n```text\n" + sanitize_text(verification.output_tail, extra_secrets) + "\n```\n")
-    if tool_trace:
-        parts.append("### Tool Call Trace\n" + "\n".join(f"- `{t}`" for t in tool_trace) + "\n")
-    parts.append("### Executive Summary\n" + sanitize_text(summary, extra_secrets) + "\n")
-    parts.append("### Full Session Transcript\n" + _render_messages_markdown(messages, extra_secrets))
+    parts.extend(
+        _audit_tail_sections(
+            token_usage=token_usage,
+            telemetry=telemetry,
+            session_meta=session_meta,
+            extra_secrets=extra_secrets,
+            tool_trace=tool_trace,
+            summary=summary,
+            messages=messages,
+            summary_heading="Executive Summary",
+            pre_tool_sections=verification_sections,
+        )
+    )
 
-    await asyncio.to_thread(_write_archive_sync, target, "\n".join(parts), append=not is_new)
+    await asyncio.to_thread(_write_archive_sync, target, header, "\n".join(parts), append=True)
     return _rel_or_abs(repo_root, target)
 
 
@@ -275,24 +338,25 @@ async def archive_discovery_turn(
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     target = repo_root / archive_dir / "discovery" / f"{stamp}_{session_id}.md"
 
-    telemetry_line = _format_turn_telemetry(telemetry)
     parts = [
         f"# Discovery Audit: `{sanitize_text(session_id, extra_secrets)}`\n",
         f"## Turn @ {sanitize_text(now.isoformat(), extra_secrets)} — Status: `{sanitize_text(status, extra_secrets)}`\n",
         f"**Objective:** {sanitize_text(objective, extra_secrets)}\n",
         f"**Read-only hints:** `{read_only_hints}`",
         f"**Files changed:** `{files_changed}` | **Scope violations:** `{scope_violations}`",
-        f"**Token usage:** input={token_usage.input}, output={token_usage.output}, "
-        f"reasoning={token_usage.reasoning}, cost_usd=${token_usage.cost_usd:.6f}\n"
-        + (f"{telemetry_line}\n" if telemetry_line else ""),
     ]
-    session_total = _format_session_total_tokens(session_meta, extra_secrets)
-    if session_total:
-        parts.append(session_total)
-    if tool_trace:
-        parts.append("### Tool Call Trace\n" + "\n".join(f"- `{t}`" for t in tool_trace) + "\n")
-    parts.append("### Findings Summary\n" + sanitize_text(summary, extra_secrets) + "\n")
-    parts.append("### Full Session Transcript\n" + _render_messages_markdown(messages, extra_secrets))
+    parts.extend(
+        _audit_tail_sections(
+            token_usage=token_usage,
+            telemetry=telemetry,
+            session_meta=session_meta,
+            extra_secrets=extra_secrets,
+            tool_trace=tool_trace,
+            summary=summary,
+            messages=messages,
+            summary_heading="Findings Summary",
+        )
+    )
 
-    await asyncio.to_thread(_write_archive_sync, target, "\n".join(parts), append=False)
+    await asyncio.to_thread(_write_archive_sync, target, "", "\n".join(parts), append=False)
     return _rel_or_abs(repo_root, target)

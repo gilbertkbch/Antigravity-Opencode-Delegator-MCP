@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,23 +26,54 @@ class StreamedTurnCapture:
     truncated: bool
 
 
+def _extract_usage_fields(container: dict[str, Any]) -> tuple[tuple[int, int, int] | None, float]:
+    """Return `((input, output, reasoning), cost)` from a message or session metadata dict."""
+    tokens = container.get("tokens")
+    counts: tuple[int, int, int] | None = None
+    if isinstance(tokens, dict):
+        counts = (
+            int(tokens.get("input") or 0),
+            int(tokens.get("output") or 0),
+            int(tokens.get("reasoning") or 0),
+        )
+    return counts, float(container.get("cost") or 0.0)
+
+
+@dataclass(slots=True)
+class _UsageAccumulator:
+    input: int = 0
+    output: int = 0
+    reasoning: int = 0
+    cost: float = 0.0
+
+    def add_message(self, msg: dict[str, Any]) -> None:
+        counts, cost = _extract_usage_fields(msg)
+        if counts is not None:
+            self.input += counts[0]
+            self.output += counts[1]
+            self.reasoning += counts[2]
+        if msg.get("cost") is not None:
+            self.cost += cost
+
+    def build(self) -> TokenUsage:
+        return TokenUsage(
+            input=self.input,
+            output=self.output,
+            reasoning=self.reasoning,
+            cost_usd=round(self.cost, 6),
+        )
+
+
 def _extract_session_id(event: dict[str, Any]) -> str | None:
     if isinstance(event.get("sessionID"), str):
         return event["sessionID"]
     for key in ("data", "properties"):
         sub = event.get(key)
-        if isinstance(sub, dict):
-            if isinstance(sub.get("sessionID"), str):
-                return sub["sessionID"]
-            part = sub.get("part")
-            if isinstance(part, dict) and isinstance(part.get("sessionID"), str):
-                return part["sessionID"]
-            info = sub.get("info")
-            if isinstance(info, dict) and isinstance(info.get("sessionID"), str):
-                return info["sessionID"]
-            form = sub.get("form")
-            if isinstance(form, dict) and isinstance(form.get("sessionID"), str):
-                return form["sessionID"]
+        if not isinstance(sub, dict):
+            continue
+        for candidate in (sub, sub.get("part"), sub.get("info"), sub.get("form")):
+            if isinstance(candidate, dict) and isinstance(candidate.get("sessionID"), str):
+                return candidate["sessionID"]
     return None
 
 
@@ -76,6 +107,65 @@ def _extract_sse_error(data: dict[str, Any]) -> str:
     return "OpenCode session error"
 
 
+def _is_within_turn(msg: dict[str, Any], since_ts: int | float) -> bool:
+    time_obj = msg.get("time")
+    created = time_obj.get("created", 0) if isinstance(time_obj, dict) else 0
+    return not (since_ts and created and created < since_ts)
+
+
+def _message_created_ts(msg: dict[str, Any]) -> float | None:
+    """Return the message's numeric `time.created` timestamp, if present."""
+    time_obj = msg.get("time")
+    if not isinstance(time_obj, dict):
+        return None
+    created = time_obj.get("created")
+    if isinstance(created, (int, float)) and not isinstance(created, bool):
+        return float(created)
+    return None
+
+
+def _extract_assistant_blocks(
+    msg: dict[str, Any], extra_secrets: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """Return `(text_blocks, tool_breadcrumbs)` from one assistant message."""
+    texts: list[str] = []
+    crumbs: list[str] = []
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return texts, crumbs
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+            texts.append(block["text"].strip())
+        elif btype == "tool":
+            tool_name = str(block.get("tool") or block.get("name") or "tool")
+            state = block.get("state") if isinstance(block.get("state"), dict) else {}
+            args = state.get("input") if isinstance(state.get("input"), dict) else block.get("input")
+            crumb = sanitize_text(
+                _format_tool_breadcrumb(tool_name, args if isinstance(args, dict) else None),
+                extra_secrets,
+            )
+            crumbs.append(crumb)
+    return texts, crumbs
+
+
+def _iter_assistant_turns(
+    messages: list[dict[str, Any]],
+    since_ts: int | float,
+    extra_secrets: Iterable[str],
+) -> Iterator[tuple[dict[str, Any], list[str], list[str]]]:
+    """Yield `(message, text_blocks, tool_breadcrumbs)` for assistant messages within the turn."""
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("type") != "assistant":
+            continue
+        if not _is_within_turn(msg, since_ts):
+            continue
+        texts, crumbs = _extract_assistant_blocks(msg, extra_secrets)
+        yield msg, texts, crumbs
+
+
 @dataclass(slots=True)
 class TokenGuard:
     """Processes OpenCode SSE events live, suppresses tool noise, and caps final summaries."""
@@ -86,6 +176,8 @@ class TokenGuard:
     min_progress_interval_s: float = 0.5
 
     _assistant_chunks: list[str] = field(default_factory=list)
+    _assistant_joined: str | None = None
+    _assistant_joined_count: int = 0
     _breadcrumbs: list[str] = field(default_factory=list)
     _tool_trace: list[str] = field(default_factory=list)
     _seen_tool_calls: set[str] = field(default_factory=set)
@@ -194,6 +286,11 @@ class TokenGuard:
         self._progress_counter += 1.0
         await on_progress(self._progress_counter, sanitize_text(message, self.extra_secrets))
 
+    @staticmethod
+    def _event_data(event: dict[str, Any]) -> dict[str, Any]:
+        data = event.get("data") if isinstance(event.get("data"), dict) else event.get("properties")
+        return data if isinstance(data, dict) else {}
+
     async def feed_event(
         self,
         event: dict[str, Any],
@@ -205,97 +302,142 @@ class TokenGuard:
             return
 
         self._last_event_at = time.monotonic()
-
         evt_type = str(event.get("type", ""))
-        data = event.get("data") if isinstance(event.get("data"), dict) else event.get("properties")
-        if not isinstance(data, dict):
-            data = {}
+        data = self._event_data(event)
 
+        if self._apply_lifecycle_event(evt_type, data):
+            return
+        if await self._handle_interaction_event(evt_type, data, on_progress):
+            return
+        await self._handle_part_event(evt_type, data, on_progress)
+
+    def _apply_lifecycle_event(self, evt_type: str, data: dict[str, Any]) -> bool:
+        """Update idle/error/interrupted state for turn lifecycle events."""
         if evt_type in {"session.idle", "message.idle"}:
             self._is_idle = True
-            return
-
+            return True
         if evt_type == "session.status":
             status = data.get("status")
             if status == "idle" or (isinstance(status, dict) and status.get("type") == "idle"):
                 self._is_idle = True
-                return
-
+                return True
+            return False
         if evt_type in {"session.error", "session.execution.failed"}:
             self._error_message = sanitize_text(_extract_sse_error(data), self.extra_secrets)
             self._is_idle = True
-            return
-
+            return True
         if evt_type == "session.execution.interrupted":
             self._interrupted = True
             self._is_idle = True
-            return
+            return True
+        return False
 
+    async def _handle_interaction_event(
+        self,
+        evt_type: str,
+        data: dict[str, Any],
+        on_progress: ProgressCallback | None,
+    ) -> bool:
         if evt_type == "permission.asked":
-            interaction = parse_permission_interaction(
-                data,
-                fallback_session_id=self.session_id,
-                extra_secrets=self.extra_secrets,
+            await self._enqueue_parsed_interaction(
+                parse_permission_interaction, data, "permission", on_progress
             )
-            if interaction is not None and self.enqueue_interaction(interaction):
-                await self._maybe_emit_progress(f"-> [permission] {interaction.title}", on_progress)
-            return
-
+            return True
         if evt_type == "permission.replied":
             req_id = str(data.get("requestID") or data.get("id") or "").strip()
             self.mark_interaction_resolved("permission", req_id)
-            return
-
+            return True
         if evt_type == "form.created":
-            interaction = parse_form_interaction(
-                data,
-                fallback_session_id=self.session_id,
-                extra_secrets=self.extra_secrets,
-            )
-            if interaction is not None and self.enqueue_interaction(interaction):
-                await self._maybe_emit_progress(f"-> [form] {interaction.title}", on_progress)
-            return
-
+            await self._enqueue_parsed_interaction(parse_form_interaction, data, "form", on_progress)
+            return True
         if evt_type in {"form.replied", "form.cancelled"}:
             form_id = str(data.get("id") or "").strip()
             self.mark_interaction_resolved("form", form_id)
-            return
+            return True
+        return False
 
-        # Handle live part updates without buffering large tool outputs into summary.
+    async def _enqueue_parsed_interaction(
+        self,
+        parser: Callable[..., PendingInteraction | None],
+        data: dict[str, Any],
+        label: str,
+        on_progress: ProgressCallback | None,
+    ) -> None:
+        interaction = parser(
+            data,
+            fallback_session_id=self.session_id,
+            extra_secrets=self.extra_secrets,
+        )
+        if interaction is not None and self.enqueue_interaction(interaction):
+            await self._maybe_emit_progress(f"-> [{label}] {interaction.title}", on_progress)
+
+    async def _handle_part_event(
+        self,
+        evt_type: str,
+        data: dict[str, Any],
+        on_progress: ProgressCallback | None,
+    ) -> None:
+        """Process live message-part updates without buffering large tool outputs."""
         part = data.get("part") if isinstance(data.get("part"), dict) else data
         part_type = str(part.get("type", ""))
 
         if part_type == "tool" or evt_type.startswith("tool."):
-            tool_name = str(part.get("tool") or part.get("name") or "tool")
-            call_id = str(part.get("callID") or part.get("id") or "")
-            state = part.get("state") if isinstance(part.get("state"), dict) else {}
-            args = state.get("input") if isinstance(state.get("input"), dict) else part.get("input")
-            if not isinstance(args, dict):
-                args = None
-
-            breadcrumb = sanitize_text(_format_tool_breadcrumb(tool_name, args), self.extra_secrets)
-            trace_key = call_id or breadcrumb
-            if trace_key not in self._seen_tool_calls:
-                self._seen_tool_calls.add(trace_key)
-                self._breadcrumbs.append(breadcrumb)
-                self._tool_trace.append(breadcrumb)
-                await self._maybe_emit_progress(breadcrumb, on_progress)
-            # Tool output (raw file dumps, command stdout) is intentionally NOT added to _assistant_chunks.
+            await self._record_tool_part(part, on_progress)
             return
-
         if part_type == "text":
-            delta = data.get("delta")
-            if isinstance(delta, str) and delta:
-                self._assistant_chunks.append(delta)
-            elif isinstance(part.get("text"), str) and part["text"]:
-                # Snapshot update: replace if it supersedes prior streamed text, else append.
-                text_val = part["text"]
-                if not self._assistant_chunks:
-                    self._assistant_chunks.append(text_val)
-                else:
-                    joined = "".join(self._assistant_chunks)
-                    if text_val.startswith(joined):
-                        self._assistant_chunks = [text_val]
+            self._record_text_part(data, part)
+
+    async def _record_tool_part(
+        self,
+        part: dict[str, Any],
+        on_progress: ProgressCallback | None,
+    ) -> None:
+        tool_name = str(part.get("tool") or part.get("name") or "tool")
+        call_id = str(part.get("callID") or part.get("id") or "")
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        args = state.get("input") if isinstance(state.get("input"), dict) else part.get("input")
+        if not isinstance(args, dict):
+            args = None
+
+        breadcrumb = sanitize_text(_format_tool_breadcrumb(tool_name, args), self.extra_secrets)
+        trace_key = call_id or breadcrumb
+        if trace_key in self._seen_tool_calls:
+            return
+        self._seen_tool_calls.add(trace_key)
+        self._breadcrumbs.append(breadcrumb)
+        self._tool_trace.append(breadcrumb)
+        await self._maybe_emit_progress(breadcrumb, on_progress)
+        # Tool output (raw file dumps, command stdout) is intentionally NOT added to _assistant_chunks.
+
+    def _assistant_text(self) -> str:
+        """Return the joined streamed text, re-joining only when chunks changed since the last call."""
+        count = len(self._assistant_chunks)
+        if self._assistant_joined is None or self._assistant_joined_count != count:
+            self._assistant_joined = "".join(self._assistant_chunks)
+            self._assistant_joined_count = count
+        return self._assistant_joined
+
+    def _replace_assistant_text(self, text: str) -> None:
+        """Normalize the buffer to a single chunk and refresh the joined-text cache."""
+        self._assistant_chunks = [text]
+        self._assistant_joined = text
+        self._assistant_joined_count = 1
+
+    def _record_text_part(self, data: dict[str, Any], part: dict[str, Any]) -> None:
+        delta = data.get("delta")
+        if isinstance(delta, str) and delta:
+            self._assistant_chunks.append(delta)
+            self._assistant_joined = None
+            return
+        text_val = part.get("text")
+        if not isinstance(text_val, str) or not text_val:
+            return
+        # Snapshot update: replace if it supersedes prior streamed text, else append.
+        if not self._assistant_chunks:
+            self._replace_assistant_text(text_val)
+            return
+        if text_val.startswith(self._assistant_text()):
+            self._replace_assistant_text(text_val)
 
     async def _maybe_emit_progress(self, message: str, on_progress: ProgressCallback | None) -> None:
         if on_progress is None or message == self._last_breadcrumb:
@@ -307,6 +449,69 @@ class TokenGuard:
         self._last_breadcrumb = message
         self._progress_counter += 1.0
         await on_progress(self._progress_counter, message)
+
+    def _resolve_message_parts(
+        self,
+        messages: list[dict[str, Any]],
+        since_ts: int | float,
+    ) -> tuple[list[str], list[str], TokenUsage]:
+        wrapup_since = self._wrapup_since_ts
+        if wrapup_since is None:
+            return extract_turn_from_messages(
+                messages,
+                since_ts=since_ts,
+                extra_secrets=self.extra_secrets,
+            )
+        usage = _UsageAccumulator()
+        trace: list[str] = []
+        post_texts: list[str] = []
+        earlier_texts: list[str] = []
+        for msg, texts, crumbs in _iter_assistant_turns(messages, since_ts, self.extra_secrets):
+            usage.add_message(msg)
+            trace.extend(crumbs)
+            created = _message_created_ts(msg)
+            if created and created < wrapup_since:
+                earlier_texts.extend(texts)
+            else:
+                post_texts.extend(texts)
+        return [*post_texts, *earlier_texts], trace, usage.build()
+
+    def _chunk_text_parts(self) -> list[str]:
+        if not self._assistant_chunks:
+            return []
+        if not self.wrapped_up:
+            return ["".join(self._assistant_chunks)]
+        post_chunks = self._assistant_chunks[self._wrapup_chunk_index :]
+        pre_chunks = self._assistant_chunks[: self._wrapup_chunk_index]
+        parts: list[str] = []
+        if post_chunks:
+            parts.append("".join(post_chunks))
+        if pre_chunks:
+            parts.append("".join(pre_chunks))
+        return parts
+
+    @staticmethod
+    def _usage_from_session_meta(session_meta: dict[str, Any] | None) -> TokenUsage | None:
+        if not isinstance(session_meta, dict):
+            return None
+        counts, cost = _extract_usage_fields(session_meta)
+        if counts is None:
+            return None
+        return TokenUsage(
+            input=counts[0],
+            output=counts[1],
+            reasoning=counts[2],
+            cost_usd=cost,
+        )
+
+    def _with_error_banner(self, raw_summary: str) -> str:
+        if not self._error_message:
+            return raw_summary
+        if not raw_summary:
+            return self._error_message
+        if self._error_message in raw_summary:
+            return raw_summary
+        return f"Session error: {self._error_message}\n\n{raw_summary}"
 
     def build_summary(
         self,
@@ -322,57 +527,20 @@ class TokenGuard:
         turn_usage = TokenUsage()
 
         if messages:
-            extracted_texts, extracted_trace, extracted_usage = extract_turn_from_messages(
-                messages,
-                since_ts=since_ts,
-                extra_secrets=self.extra_secrets,
-            )
-            if self.wrapped_up and self._wrapup_since_ts is not None:
-                post_texts, _post_trace, _post_usage = extract_turn_from_messages(
-                    messages,
-                    since_ts=self._wrapup_since_ts,
-                    extra_secrets=self.extra_secrets,
-                )
-                seen = set(post_texts)
-                earlier_texts = [t for t in extracted_texts if t not in seen]
-                ordered_texts = [*post_texts, *earlier_texts]
-            else:
-                ordered_texts = extracted_texts
-            if ordered_texts:
-                text_parts = ordered_texts
+            text_parts, extracted_trace, turn_usage = self._resolve_message_parts(messages, since_ts)
             if extracted_trace:
                 trace = extracted_trace
-            turn_usage = extracted_usage
 
-        if not text_parts and self._assistant_chunks:
-            if self.wrapped_up:
-                post_chunks = self._assistant_chunks[self._wrapup_chunk_index :]
-                pre_chunks = self._assistant_chunks[: self._wrapup_chunk_index]
-                chunk_parts: list[str] = []
-                if post_chunks:
-                    chunk_parts.append("".join(post_chunks))
-                if pre_chunks:
-                    chunk_parts.append("".join(pre_chunks))
-                text_parts = chunk_parts
-            else:
-                text_parts = ["".join(self._assistant_chunks)]
+        if not text_parts:
+            text_parts = self._chunk_text_parts()
 
-        if isinstance(session_meta, dict) and turn_usage.input == 0 and turn_usage.output == 0:
-            tokens = session_meta.get("tokens")
-            if isinstance(tokens, dict):
-                turn_usage = TokenUsage(
-                    input=int(tokens.get("input") or 0),
-                    output=int(tokens.get("output") or 0),
-                    reasoning=int(tokens.get("reasoning") or 0),
-                    cost_usd=float(session_meta.get("cost") or 0.0),
-                )
+        if turn_usage.input == 0 and turn_usage.output == 0:
+            meta_usage = self._usage_from_session_meta(session_meta)
+            if meta_usage is not None:
+                turn_usage = meta_usage
 
         raw_summary = "\n\n".join(p.strip() for p in text_parts if p and p.strip()).strip()
-        if self._error_message:
-            if not raw_summary:
-                raw_summary = self._error_message
-            elif self._error_message not in raw_summary:
-                raw_summary = f"Session error: {self._error_message}\n\n{raw_summary}"
+        raw_summary = self._with_error_banner(raw_summary)
         if not raw_summary:
             raw_summary = "Worker completed without a textual summary."
 
@@ -405,47 +573,11 @@ def extract_turn_from_messages(
     """Extract assistant text (suppressing tool dumps), tool trace, and token usage for the turn."""
     assistant_texts: list[str] = []
     tool_trace: list[str] = []
-    in_tok = 0
-    out_tok = 0
-    reason_tok = 0
-    cost = 0.0
+    usage = _UsageAccumulator()
 
-    for msg in messages:
-        if not isinstance(msg, dict) or msg.get("type") != "assistant":
-            continue
-        created = (msg.get("time") or {}).get("created", 0) if isinstance(msg.get("time"), dict) else 0
-        if since_ts and created and created < since_ts:
-            continue
+    for msg, texts, crumbs in _iter_assistant_turns(messages, since_ts, extra_secrets):
+        usage.add_message(msg)
+        assistant_texts.extend(texts)
+        tool_trace.extend(crumbs)
 
-        tokens = msg.get("tokens")
-        if isinstance(tokens, dict):
-            in_tok += int(tokens.get("input") or 0)
-            out_tok += int(tokens.get("output") or 0)
-            reason_tok += int(tokens.get("reasoning") or 0)
-        if msg.get("cost") is not None:
-            cost += float(msg.get("cost") or 0.0)
-
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
-                assistant_texts.append(block["text"].strip())
-            elif btype == "tool":
-                tool_name = str(block.get("tool") or block.get("name") or "tool")
-                state = block.get("state") if isinstance(block.get("state"), dict) else {}
-                args = state.get("input") if isinstance(state.get("input"), dict) else block.get("input")
-                crumb = sanitize_text(
-                    _format_tool_breadcrumb(tool_name, args if isinstance(args, dict) else None),
-                    extra_secrets,
-                )
-                tool_trace.append(crumb)
-
-    return (
-        assistant_texts,
-        tool_trace,
-        TokenUsage(input=in_tok, output=out_tok, reasoning=reason_tok, cost_usd=round(cost, 6)),
-    )
+    return assistant_texts, tool_trace, usage.build()

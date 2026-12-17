@@ -46,6 +46,8 @@ DELEGATION_TOOL_NAMES: tuple[str, ...] = (
 STATE_WATCH_INTERVAL_S = 0.1
 _ORIGINAL_STDIO_SERVER = stdio_server
 
+ToolSpec = tuple[Callable[..., Any], dict[str, Any]]
+
 SERVER_INSTRUCTIONS = (
     "Delegate multi-line implementation, tests, refactors, and codebase exploration to a persistent "
     "OpenCode worker via `delegate_build` or `delegate_discover` rather than doing bulk work in the main context. "
@@ -85,10 +87,7 @@ class _SessionRegistry:
     def remember(self, session: Any | None) -> None:
         if session is None:
             return
-        try:
-            self._sessions[self._key(session)] = session
-        except Exception:
-            return
+        self._sessions[self._key(session)] = session
 
     async def notify_tools_changed(self, extra_session: Any | None = None) -> None:
         if extra_session is not None:
@@ -113,8 +112,18 @@ class DelegationMCPServer(MCPServer):
         self.delegator_enabled: bool = True
         self.state_file: Path | None = None
         self._active_sessions = _SessionRegistry()
-        self._toggle_lock = asyncio.Lock()
         self._state_watcher_task: asyncio.Task[None] | None = None
+
+    def set_lifespan(self, lifespan: Callable[[MCPServer], Any]) -> None:
+        """Install the lifespan after construction so wiring avoids forward references."""
+
+        @asynccontextmanager
+        async def wrapped(_server: Any) -> AsyncIterator[Any]:
+            async with lifespan(self) as context:
+                yield context
+
+        self.settings.lifespan = lifespan
+        self._lowlevel_server.lifespan = wrapped
 
     async def run_stdio_async(self) -> None:
         """Run the server over stdio advertising the tools list-changed capability."""
@@ -170,6 +179,148 @@ class AppState:
     service: DelegationService
 
 
+class _ToolToggleController:
+    """Owns dynamic registration, state-file watching, and change notifications for delegation tools."""
+
+    def __init__(
+        self,
+        mcp: DelegationMCPServer,
+        daemon: DaemonManager,
+        specs: dict[str, ToolSpec],
+        control_spec: ToolSpec,
+        sessions: _SessionRegistry,
+        state_file: Path,
+    ) -> None:
+        self._mcp = mcp
+        self._daemon = daemon
+        self._specs = specs
+        self._control_spec = control_spec
+        self._sessions = sessions
+        self._state_file = state_file
+        self._toggle_lock = asyncio.Lock()
+
+    def register_initial_tools(self, *, enabled: bool) -> None:
+        # Register in the historical order so existing tool listings stay stable.
+        if enabled:
+            for name in ("delegate_build", "delegate_discover", "opencode_list_models"):
+                fn, kwargs = self._specs[name]
+                self._mcp.add_tool(fn, **kwargs)
+        control_fn, control_kwargs = self._control_spec
+        self._mcp.add_tool(control_fn, **control_kwargs)
+        if enabled:
+            fn, kwargs = self._specs["opencode_reply_interaction"]
+            self._mcp.add_tool(fn, **kwargs)
+
+    async def sync_tools(self, enabled: bool) -> None:
+        current = {tool.name for tool in await self._mcp.list_tools()}
+        if enabled:
+            for name in DELEGATION_TOOL_NAMES:
+                if name not in current:
+                    fn, kwargs = self._specs[name]
+                    self._mcp.add_tool(fn, **kwargs)
+        else:
+            for name in DELEGATION_TOOL_NAMES:
+                if name in current:
+                    try:
+                        self._mcp.remove_tool(name)
+                    except ToolError:
+                        pass
+        self._mcp.delegator_enabled = enabled
+
+    async def _apply_enabled_locked(
+        self,
+        enabled: bool,
+        *,
+        session: Any | None = None,
+        force_notify: bool = False,
+        stop_daemon: bool = False,
+    ) -> None:
+        changed = self._mcp.delegator_enabled != enabled
+        if stop_daemon and not enabled:
+            await self._daemon.stop()
+        await self.sync_tools(enabled)
+        if force_notify or changed:
+            await self._sessions.notify_tools_changed(session)
+
+    async def apply_enabled(
+        self,
+        enabled: bool,
+        *,
+        session: Any | None = None,
+        force_notify: bool = False,
+        stop_daemon: bool = False,
+    ) -> None:
+        async with self._toggle_lock:
+            await self._apply_enabled_locked(
+                enabled,
+                session=session,
+                force_notify=force_notify,
+                stop_daemon=stop_daemon,
+            )
+
+    async def handle_control(
+        self,
+        service: DelegationService,
+        action: Literal["status", "restart", "abort", "enable", "disable"],
+        *,
+        session_id: str | None = None,
+        directory: str | None = None,
+        session: Any | None = None,
+    ) -> ServerControlResult:
+        async with self._toggle_lock:
+            result = await service.server_control(
+                action,
+                session_id=session_id,
+                directory=directory,
+            )
+            if action in {"enable", "disable"}:
+                await self._apply_enabled_locked(
+                    action == "enable",
+                    session=session,
+                    force_notify=True,
+                )
+            elif action == "status" and result.delegator_enabled != self._mcp.delegator_enabled:
+                await self._apply_enabled_locked(result.delegator_enabled, session=session)
+            return result
+
+    async def watch_state_file(self, last_signature: tuple[int, int, int] | None) -> None:
+        while True:
+            await asyncio.sleep(STATE_WATCH_INTERVAL_S)
+            signature = state_file_signature(self._state_file)
+            if signature == last_signature:
+                continue
+            last_signature = signature
+            enabled = read_delegator_enabled(self._state_file)
+            async with self._toggle_lock:
+                if enabled == self._mcp.delegator_enabled:
+                    continue
+                await self._apply_enabled_locked(
+                    enabled,
+                    force_notify=True,
+                    stop_daemon=not enabled,
+                )
+
+
+def _server_control_spec(fn: Callable[..., Any]) -> ToolSpec:
+    return (
+        fn,
+        {
+            "name": "opencode_server_control",
+            "title": "Control OpenCode Daemon",
+            "description": (
+                "Inspect daemon health/status ('status'), force a restart ('restart'), abort a turn ('abort'), "
+                "or turn delegation tools on/off ('enable'/'disable')."
+            ),
+            "annotations": ToolAnnotations(
+                read_only_hint=False,
+                destructive_hint=False,
+                idempotent_hint=True,
+                open_world_hint=False,
+            ),
+        },
+    )
+
+
 def create_server(config: ServerConfig | None = None) -> MCPServer:
     """Create and configure the `agy-opencode-delegation-mcp` MCP server."""
     cfg = config or ServerConfig.from_env()
@@ -179,44 +330,24 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
     state_file = cfg.state_file
     initial_enabled = read_delegator_enabled(state_file)
     initial_state_signature = state_file_signature(state_file)
+    app_state = AppState(config=cfg, daemon=daemon, client=client, service=service)
 
     sessions = _SessionRegistry()
+
+    mcp = DelegationMCPServer(
+        name="agy-opencode-delegation-mcp",
+        title="AGY OpenCode Delegation",
+        instructions=SERVER_INSTRUCTIONS,
+    )
+    mcp.delegator_enabled = initial_enabled
+    mcp.state_file = state_file
+    mcp._active_sessions = sessions
 
     def capture_session(ctx: Any | None) -> Any | None:
         session = _session_from_ctx(ctx)
         if session is not None:
             sessions.remember(session)
         return session
-
-    @asynccontextmanager
-    async def lifespan(_server: MCPServer) -> AsyncIterator[AppState]:
-        watcher_task = asyncio.create_task(_watch_state_file(initial_state_signature))
-        mcp._state_watcher_task = watcher_task
-        try:
-            yield AppState(config=cfg, daemon=daemon, client=client, service=service)
-        finally:
-            watcher_task.cancel()
-            try:
-                await watcher_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.debug("delegator state watcher stopped with error", exc_info=True)
-            finally:
-                if mcp._state_watcher_task is watcher_task:
-                    mcp._state_watcher_task = None
-                await client.close()
-                await daemon.stop()
-
-    mcp = DelegationMCPServer(
-        name="agy-opencode-delegation-mcp",
-        title="AGY OpenCode Delegation",
-        instructions=SERVER_INSTRUCTIONS,
-        lifespan=lifespan,
-    )
-    mcp.delegator_enabled = initial_enabled
-    mcp.state_file = state_file
-    mcp._active_sessions = sessions
 
     async def _remember_session_middleware(ctx: Any, call_next: Any) -> Any:
         capture_session(getattr(ctx, "session", None))
@@ -292,20 +423,13 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
     ) -> CallToolResult:
         try:
             session = capture_session(ctx)
-            async with mcp._toggle_lock:
-                res: ServerControlResult = await service.server_control(
-                    action,
-                    session_id=session_id,
-                    directory=directory,
-                )
-                if action in {"enable", "disable"}:
-                    await _apply_enabled_locked(
-                        action == "enable",
-                        session=session,
-                        force_notify=True,
-                    )
-                elif action == "status" and res.delegator_enabled != mcp.delegator_enabled:
-                    await _apply_enabled_locked(res.delegator_enabled, session=session)
+            res: ServerControlResult = await controller.handle_control(
+                service,
+                action,
+                session_id=session_id,
+                directory=directory,
+                session=session,
+            )
             return _tool_result(res.model_dump(), is_error=False)
         except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
             return _tool_result({"error": str(exc)}, is_error=True)
@@ -342,82 +466,37 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         opencode_list_models=opencode_list_models,
         opencode_reply_interaction=opencode_reply_interaction,
     )
-    control_spec = (
-        opencode_server_control,
-        {
-            "name": "opencode_server_control",
-            "title": "Control OpenCode Daemon",
-            "description": (
-                "Inspect daemon health/status ('status'), force a restart ('restart'), abort a turn ('abort'), "
-                "or turn delegation tools on/off ('enable'/'disable')."
-            ),
-            "annotations": ToolAnnotations(
-                read_only_hint=False,
-                destructive_hint=False,
-                idempotent_hint=True,
-                open_world_hint=False,
-            ),
-        },
+    controller = _ToolToggleController(
+        mcp,
+        daemon,
+        specs,
+        _server_control_spec(opencode_server_control),
+        sessions,
+        state_file,
     )
+    controller.register_initial_tools(enabled=initial_enabled)
 
-    async def _sync_tools(enabled: bool) -> None:
-        current = {tool.name for tool in await mcp.list_tools()}
-        if enabled:
-            for name in DELEGATION_TOOL_NAMES:
-                if name not in current:
-                    fn, kwargs = specs[name]
-                    mcp.add_tool(fn, **kwargs)
-        else:
-            for name in DELEGATION_TOOL_NAMES:
-                if name in current:
-                    try:
-                        mcp.remove_tool(name)
-                    except ToolError:
-                        pass
-        mcp.delegator_enabled = enabled
+    @asynccontextmanager
+    async def lifespan(_server: MCPServer) -> AsyncIterator[AppState]:
+        watcher_task = asyncio.create_task(controller.watch_state_file(initial_state_signature))
+        mcp._state_watcher_task = watcher_task
+        try:
+            yield app_state
+        finally:
+            watcher_task.cancel()
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("delegator state watcher stopped with error", exc_info=True)
+            finally:
+                if mcp._state_watcher_task is watcher_task:
+                    mcp._state_watcher_task = None
+                await client.close()
+                await daemon.stop()
 
-    async def _apply_enabled_locked(
-        enabled: bool,
-        *,
-        session: Any | None = None,
-        force_notify: bool = False,
-        stop_daemon: bool = False,
-    ) -> None:
-        changed = mcp.delegator_enabled != enabled
-        if stop_daemon and not enabled:
-            await daemon.stop()
-        await _sync_tools(enabled)
-        if force_notify or changed:
-            await sessions.notify_tools_changed(session)
-
-    async def _watch_state_file(last_signature: tuple[int, int, int] | None) -> None:
-        while True:
-            await asyncio.sleep(STATE_WATCH_INTERVAL_S)
-            signature = state_file_signature(state_file)
-            if signature == last_signature:
-                continue
-            last_signature = signature
-            enabled = read_delegator_enabled(state_file)
-            async with mcp._toggle_lock:
-                if enabled == mcp.delegator_enabled:
-                    continue
-                await _apply_enabled_locked(
-                    enabled,
-                    force_notify=True,
-                    stop_daemon=not enabled,
-                )
-
-    # Register in the historical order so existing tool listings stay stable.
-    if initial_enabled:
-        for name in ("delegate_build", "delegate_discover", "opencode_list_models"):
-            fn, kwargs = specs[name]
-            mcp.add_tool(fn, **kwargs)
-    control_fn, control_kwargs = control_spec
-    mcp.add_tool(control_fn, **control_kwargs)
-    if initial_enabled:
-        fn, kwargs = specs["opencode_reply_interaction"]
-        mcp.add_tool(fn, **kwargs)
-
+    mcp.set_lifespan(lifespan)
     return mcp
 
 
@@ -427,7 +506,7 @@ def _delegation_tool_specs_from_callables(
     delegate_discover: Callable[..., Any],
     opencode_list_models: Callable[..., Any],
     opencode_reply_interaction: Callable[..., Any],
-) -> dict[str, tuple[Callable[..., Any], dict[str, Any]]]:
+) -> dict[str, ToolSpec]:
     """Build the exact metadata for the four toggleable delegation tools."""
     return {
         "delegate_build": (

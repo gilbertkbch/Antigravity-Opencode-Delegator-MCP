@@ -41,8 +41,28 @@ _RATE_LIMIT_OR_MODEL_HINTS = (
     "provider",
 )
 
+BuildStatus = Literal[
+    "completed",
+    "failed",
+    "scope_violation",
+    "verification_failed",
+    "timeout",
+    "aborted",
+    "needs_input",
+    "partial",
+]
+DiscoverStatus = Literal[
+    "completed",
+    "failed",
+    "scope_violation",
+    "timeout",
+    "aborted",
+    "needs_input",
+    "partial",
+]
 
-@dataclass(slots=True)
+
+@dataclass(frozen=True, slots=True)
 class TurnOutcome:
     """Shared state captured while executing one delegated turn."""
 
@@ -60,6 +80,15 @@ class TurnOutcome:
     worker_elapsed_s: float = 0.0
     wrapped_up: bool = False
     wrapup_at_s: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnReport:
+    """Pre-archive summary, telemetry, and status banner shared by finalizers."""
+
+    prelim: StreamedTurnCapture
+    telemetry: TurnTelemetry
+    prefix: str
 
 
 def compute_context_telemetry(messages: list[dict[str, Any]], since_ts: int) -> tuple[int, int]:
@@ -88,8 +117,7 @@ def compute_context_telemetry(messages: list[dict[str, Any]], since_ts: int) -> 
             + int(cache.get("read") or 0)
             + int(cache.get("write") or 0)
         )
-        if context_tokens > peak:
-            peak = context_tokens
+        peak = max(peak, context_tokens)
     return peak, session_turns
 
 
@@ -127,6 +155,22 @@ def cap_summary_with_prefix(prefix: str, body: str, max_chars: int, *, artifact_
     return combined if len(combined) <= max_chars else combined[:max_chars]
 
 
+def _scope_violation_banner(scope_violations: list[str], *, read_only: bool) -> str:
+    joined = ", ".join(scope_violations)
+    if read_only:
+        return f"READ-ONLY VIOLATION: discovery modified files: {joined}."
+    return (
+        f"SCOPE VIOLATION: unauthorized files changed: {joined}. "
+        "Verification skipped; working tree left intact for inspection."
+    )
+
+
+def _wrapup_banner(wrapup_at_s: float | None) -> str:
+    if wrapup_at_s is not None:
+        return f"Soft deadline reached at {int(wrapup_at_s)}s; worker returned a partial wrap-up report."
+    return "Soft deadline reached; worker returned a partial wrap-up report."
+
+
 def status_prefix(
     status: str,
     *,
@@ -137,72 +181,46 @@ def status_prefix(
     wrapup_at_s: float | None = None,
 ) -> str:
     """Return the status banner that must survive summary capping."""
-    wrapup_banner = (
-        f"Soft deadline reached at {int(wrapup_at_s)}s; worker returned a partial wrap-up report."
-        if wrapup_at_s is not None
-        else "Soft deadline reached; worker returned a partial wrap-up report."
-    )
     if status == "scope_violation":
-        if read_only:
-            base = f"READ-ONLY VIOLATION: discovery modified files: {', '.join(scope_violations)}."
-        else:
-            base = (
-                f"SCOPE VIOLATION: unauthorized files changed: {', '.join(scope_violations)}. "
-                "Verification skipped; working tree left intact for inspection."
-            )
+        base = _scope_violation_banner(scope_violations, read_only=read_only)
         if wrapped_up:
-            return f"{base}\n{wrapup_banner}\n\n"
+            return f"{base}\n{_wrapup_banner(wrapup_at_s)}\n\n"
         return f"{base}\n\n"
     if status == "timeout":
-        if wrapped_up:
-            return (
-                f"Turn timed out after {wall_clock_s}s and was aborted "
-                "(soft-deadline wrap-up did not finish in time).\n\n"
-            )
-        return f"Turn timed out after {wall_clock_s}s and was aborted.\n\n"
+        suffix = " (soft-deadline wrap-up did not finish in time)" if wrapped_up else ""
+        return f"Turn timed out after {wall_clock_s}s and was aborted{suffix}.\n\n"
     if status == "aborted":
         return "Turn was interrupted/aborted.\n\n"
     if status == "partial":
-        return f"{wrapup_banner}\n\n"
-    if status == "verification_failed":
-        if wrapped_up:
-            return f"{wrapup_banner} Verification failed after wrap-up.\n\n"
-        return ""
+        return f"{_wrapup_banner(wrapup_at_s)}\n\n"
+    if status == "verification_failed" and wrapped_up:
+        return f"{_wrapup_banner(wrapup_at_s)} Verification failed after wrap-up.\n\n"
     return ""
 
 
 def finalize_summary(
     *,
-    guard: TokenGuard,
-    messages: list[dict[str, Any]],
-    since_ts: int,
-    session_meta: dict[str, Any],
+    capture: StreamedTurnCapture,
+    error_message: str | None,
     summary_prefix: str,
     status: str,
     model: ModelSpec,
     secrets: list[str],
     max_output_chars: int,
     artifact_path: str,
-) -> tuple[StreamedTurnCapture, str]:
+) -> str:
     """Build the final capped summary, keeping status prefixes and fallback hints."""
-    final_capture = guard.build_summary(
-        messages=messages,
-        since_ts=since_ts,
-        session_meta=session_meta,
-        artifact_path=artifact_path,
-    )
-    body = final_capture.summary
-    if status == "failed" and guard.error_message:
-        hint = format_model_fallback_hint(guard.error_message, model)
+    body = capture.summary
+    if status == "failed" and error_message:
+        hint = format_model_fallback_hint(error_message, model)
         if hint:
             body = sanitize_text(body + hint, secrets)
-    summary = cap_summary_with_prefix(
+    return cap_summary_with_prefix(
         sanitize_text(summary_prefix, secrets),
         body,
         max_output_chars,
         artifact_path=artifact_path,
     )
-    return final_capture, summary
 
 
 def _resolve_terminal_status(
@@ -222,44 +240,24 @@ def _resolve_terminal_status(
     return None
 
 
-async def finalize_build_turn(
-    order: ValidatedBuildOrder,
+def _resolve_verification_status(
+    ver_result: VerificationResult,
+    *,
+    wrapped_up: bool,
+) -> Literal["completed", "verification_failed", "partial"]:
+    if wrapped_up:
+        return "verification_failed" if ver_result.exit_code != 0 else "partial"
+    return "completed" if ver_result.exit_code == 0 else "verification_failed"
+
+
+def _prepare_turn_report(
     turn: TurnOutcome,
     *,
-    archive_dir: str,
-) -> tuple[DelegationResult, bool]:
-    """Run verification, archival, and summary capping for a completed/stopped build turn."""
-    terminal = _resolve_terminal_status(turn, fail_only_if_no_changes=True)
-    verification_elapsed_s: float | None = None
-    if terminal is not None:
-        status: Literal[
-            "completed",
-            "failed",
-            "scope_violation",
-            "verification_failed",
-            "timeout",
-            "aborted",
-            "needs_input",
-            "partial",
-        ] = terminal
-        ver_result = VerificationResult(command=order.verification.command, skipped=True)
-    else:
-        verify_started_at = time.monotonic()
-        ver_result = await run_verification(
-            order.repo_root,
-            order.verification.command,
-            timeout_s=order.verification.timeout_s,
-            max_output_chars=order.limits.max_output_chars,
-        )
-        verification_elapsed_s = time.monotonic() - verify_started_at
-        if turn.wrapped_up:
-            status = "verification_failed" if ver_result.exit_code != 0 else "partial"
-        else:
-            status = "completed" if ver_result.exit_code == 0 else "verification_failed"
-
-    ver_result = ver_result.model_copy(
-        update={"output_tail": sanitize_text(ver_result.output_tail, turn.secrets)}
-    )
+    status: str,
+    wall_clock_s: int,
+    verification_elapsed_s: float | None,
+    read_only: bool = False,
+) -> _TurnReport:
     prelim = turn.guard.build_summary(
         messages=turn.messages,
         since_ts=turn.since_ts,
@@ -278,10 +276,46 @@ async def finalize_build_turn(
     )
     prefix = status_prefix(
         status,
-        wall_clock_s=order.limits.wall_clock_s,
+        wall_clock_s=wall_clock_s,
         scope_violations=turn.scope.violations,
+        read_only=read_only,
         wrapped_up=turn.wrapped_up,
         wrapup_at_s=turn.wrapup_at_s,
+    )
+    return _TurnReport(prelim=prelim, telemetry=telemetry, prefix=prefix)
+
+
+async def finalize_build_turn(
+    order: ValidatedBuildOrder,
+    turn: TurnOutcome,
+    *,
+    archive_dir: str,
+) -> tuple[DelegationResult, bool]:
+    """Run verification, archival, and summary capping for a completed/stopped build turn."""
+    terminal = _resolve_terminal_status(turn, fail_only_if_no_changes=True)
+    verification_elapsed_s: float | None = None
+    if terminal is not None:
+        status: BuildStatus = terminal
+        ver_result = VerificationResult(command=order.verification.command, skipped=True)
+    else:
+        verify_started_at = time.monotonic()
+        ver_result = await run_verification(
+            order.repo_root,
+            order.verification.command,
+            timeout_s=order.verification.timeout_s,
+            max_output_chars=order.limits.max_output_chars,
+        )
+        verification_elapsed_s = time.monotonic() - verify_started_at
+        status = _resolve_verification_status(ver_result, wrapped_up=turn.wrapped_up)
+
+    ver_result = ver_result.model_copy(
+        update={"output_tail": sanitize_text(ver_result.output_tail, turn.secrets)}
+    )
+    report = _prepare_turn_report(
+        turn,
+        status=status,
+        wall_clock_s=order.limits.wall_clock_s,
+        verification_elapsed_s=verification_elapsed_s,
     )
     artifact_path = await archive_session_turn(
         repo_root=order.repo_root,
@@ -293,20 +327,18 @@ async def finalize_build_turn(
         files_changed=turn.scope.files_changed,
         scope_violations=turn.scope.violations,
         verification=ver_result,
-        token_usage=prelim.token_usage,
-        tool_trace=prelim.tool_trace,
-        summary=prefix + prelim.summary,
+        token_usage=report.prelim.token_usage,
+        tool_trace=report.prelim.tool_trace,
+        summary=report.prefix + report.prelim.summary,
         messages=turn.messages,
         session_meta=turn.session_meta,
         extra_secrets=turn.secrets,
-        telemetry=telemetry,
+        telemetry=report.telemetry,
     )
-    final_capture, combined_summary = finalize_summary(
-        guard=turn.guard,
-        messages=turn.messages,
-        since_ts=turn.since_ts,
-        session_meta=turn.session_meta,
-        summary_prefix=prefix,
+    combined_summary = finalize_summary(
+        capture=report.prelim,
+        error_message=turn.guard.error_message,
+        summary_prefix=report.prefix,
         status=status,
         model=order.model,
         secrets=turn.secrets,
@@ -319,8 +351,8 @@ async def finalize_build_turn(
         files_changed=turn.scope.files_changed,
         scope_violations=turn.scope.violations,
         verification_results=ver_result,
-        token_usage=final_capture.token_usage,
-        telemetry=telemetry,
+        token_usage=report.prelim.token_usage,
+        telemetry=report.telemetry,
         summary=combined_summary,
         artifact_path=artifact_path,
     )
@@ -335,39 +367,13 @@ async def finalize_discover_turn(
 ) -> tuple[DiscoveryResult, bool]:
     """Run archival and summary capping for a completed/stopped discovery turn."""
     terminal = _resolve_terminal_status(turn)
-    status: Literal[
-        "completed",
-        "failed",
-        "scope_violation",
-        "timeout",
-        "aborted",
-        "needs_input",
-        "partial",
-    ] = terminal or ("partial" if turn.wrapped_up else "completed")
-
-    prelim = turn.guard.build_summary(
-        messages=turn.messages,
-        since_ts=turn.since_ts,
-        session_meta=turn.session_meta,
-    )
-    peak_context_tokens, session_turns = compute_context_telemetry(turn.messages, turn.since_ts)
-    telemetry = TurnTelemetry(
-        peak_context_tokens=peak_context_tokens,
-        session_turns=session_turns,
-        recommend_fresh_session=should_recommend_fresh_session(
-            status, peak_context_tokens, turn.wrapped_up
-        ),
-        worker_elapsed_s=turn.worker_elapsed_s,
-        verification_elapsed_s=None,
-        wrapup=turn.wrapped_up,
-    )
-    prefix = status_prefix(
-        status,
+    status: DiscoverStatus = terminal or ("partial" if turn.wrapped_up else "completed")
+    report = _prepare_turn_report(
+        turn,
+        status=status,
         wall_clock_s=order.limits.wall_clock_s,
-        scope_violations=turn.scope.violations,
+        verification_elapsed_s=None,
         read_only=True,
-        wrapped_up=turn.wrapped_up,
-        wrapup_at_s=turn.wrapup_at_s,
     )
     artifact_path = await archive_discovery_turn(
         repo_root=order.repo_root,
@@ -375,23 +381,21 @@ async def finalize_discover_turn(
         session_id=turn.session_id,
         status=status,
         objective=order.objective,
-        read_only_hints=order.read_only,
+        read_only_hints=list(order.read_only),
         files_changed=turn.scope.files_changed,
         scope_violations=turn.scope.violations,
-        token_usage=prelim.token_usage,
-        tool_trace=prelim.tool_trace,
-        summary=prefix + prelim.summary,
+        token_usage=report.prelim.token_usage,
+        tool_trace=report.prelim.tool_trace,
+        summary=report.prefix + report.prelim.summary,
         messages=turn.messages,
         session_meta=turn.session_meta,
         extra_secrets=turn.secrets,
-        telemetry=telemetry,
+        telemetry=report.telemetry,
     )
-    final_capture, disc_summary = finalize_summary(
-        guard=turn.guard,
-        messages=turn.messages,
-        since_ts=turn.since_ts,
-        session_meta=turn.session_meta,
-        summary_prefix=prefix,
+    disc_summary = finalize_summary(
+        capture=report.prelim,
+        error_message=turn.guard.error_message,
+        summary_prefix=report.prefix,
         status=status,
         model=order.model,
         secrets=turn.secrets,
@@ -403,8 +407,8 @@ async def finalize_discover_turn(
         session_id=turn.session_id,
         files_changed=turn.scope.files_changed,
         scope_violations=turn.scope.violations,
-        token_usage=final_capture.token_usage,
-        telemetry=telemetry,
+        token_usage=report.prelim.token_usage,
+        telemetry=report.telemetry,
         summary=disc_summary,
         artifact_path=artifact_path,
     )

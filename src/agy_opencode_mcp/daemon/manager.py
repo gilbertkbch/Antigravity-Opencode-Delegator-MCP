@@ -19,10 +19,7 @@ import httpx
 
 from ..config import ServerConfig
 from ..state import (
-    cleanup_orphan_pid as _cleanup_orphan_pid_file,
-)
-from ..state import (
-    is_opencode_pid_alive,
+    cleanup_orphan_pid,
     remove_pid_file,
     terminate_pid,
     write_pid_file,
@@ -87,11 +84,6 @@ def resolve_opencode_binary(configured: str | None = None) -> str:
     )
 
 
-def _is_opencode_pid_alive(pid: int) -> bool:
-    """Check whether `pid` is an active `opencode` process before terminating it."""
-    return is_opencode_pid_alive(pid)
-
-
 def _terminate_pid(pid: int) -> None:
     """Best-effort termination of an orphaned `opencode` process."""
     terminate_pid(pid)
@@ -135,11 +127,12 @@ class DaemonManager:
 
     def info(self) -> DaemonInfo:
         """Return safe runtime diagnostics (no passwords)."""
-        uptime = (time.monotonic() - self._started_at) if (self._started_at and self._is_process_alive()) else 0.0
+        alive = self._is_process_alive()
+        uptime = (time.monotonic() - self._started_at) if (self._started_at and alive) else 0.0
         return DaemonInfo(
             state=self._state.value,
-            pid=self._process.pid if (self._process and self._is_process_alive()) else None,
-            port=self._port if self._is_process_alive() else None,
+            pid=self._process.pid if (self._process and alive) else None,
+            port=self._port if alive else None,
             hostname=self.config.opencode_hostname,
             cwd=str(self._cwd) if self._cwd else None,
             uptime_s=round(uptime, 2),
@@ -150,9 +143,19 @@ class DaemonManager:
     def _is_process_alive(self) -> bool:
         return self._process is not None and self._process.poll() is None
 
+    def _can_reuse_process(self) -> bool:
+        return self._is_process_alive() and self._port is not None and self.credentials.is_set
+
     def has_exited(self) -> bool:
         """Return True when a managed daemon process was started and has already terminated."""
         return self._process is not None and not self._is_process_alive()
+
+    async def _confirm_reusable_ready_locked(self, verify_health: bool) -> bool:
+        """Probe a reusable process when requested and mark it READY on success."""
+        if verify_health and not await self._probe_health():
+            return False
+        self._state = DaemonState.READY
+        return True
 
     async def ensure_running(
         self,
@@ -165,31 +168,30 @@ class DaemonManager:
 
         async with self._lock:
             if not self.config.auto_serve:
-                # Automatic spawning is disabled: only reuse an already-running daemon.
-                if self._is_process_alive() and self._port is not None and self.credentials.is_set:
-                    if self._cwd is not None and self._cwd != target_cwd:
-                        raise DaemonStartupError(
-                            "OPENCODE_AUTO_SERVE is disabled and the running daemon serves a different "
-                            "directory; use restart() to start it explicitly."
-                        )
-                    if not verify_health or await self._probe_health():
-                        self._state = DaemonState.READY
-                        return self.info()
-                raise DaemonStartupError(
-                    "OPENCODE_AUTO_SERVE is disabled; the OpenCode daemon is not running. "
-                    "Start it explicitly with restart()."
-                )
-
-            if self._is_process_alive() and self._port is not None and self.credentials.is_set:
+                return await self._reuse_or_fail_locked(target_cwd, verify_health)
+            if self._can_reuse_process():
                 if self._cwd is not None and self._cwd != target_cwd:
                     await self._stop_locked()
-                elif not verify_health or await self._probe_health():
-                    self._state = DaemonState.READY
+                elif await self._confirm_reusable_ready_locked(verify_health):
                     return self.info()
                 else:
                     await self._stop_locked()
-
             return await self._start_with_retries_locked(target_cwd)
+
+    async def _reuse_or_fail_locked(self, target_cwd: Path, verify_health: bool) -> DaemonInfo:
+        """Reuse an already-running daemon when auto-serve is disabled, else fail clearly."""
+        if self._can_reuse_process():
+            if self._cwd is not None and self._cwd != target_cwd:
+                raise DaemonStartupError(
+                    "OPENCODE_AUTO_SERVE is disabled and the running daemon serves a different "
+                    "directory; use restart() to start it explicitly."
+                )
+            if await self._confirm_reusable_ready_locked(verify_health):
+                return self.info()
+        raise DaemonStartupError(
+            "OPENCODE_AUTO_SERVE is disabled; the OpenCode daemon is not running. "
+            "Start it explicitly with restart()."
+        )
 
     async def restart(self, directory: Path | None = None) -> DaemonInfo:
         """Force a clean restart of the daemon."""
@@ -222,11 +224,8 @@ class DaemonManager:
         self._state = DaemonState.FAILED
         raise DaemonStartupError(f"Failed to start OpenCode daemon after {self.MAX_RESTARTS} attempts: {last_error}")
 
-    async def _spawn_and_probe_locked(self, target_cwd: Path) -> None:
-        self._cleanup_orphan_pid()
-        self._state = DaemonState.SPAWNING
-        binary = resolve_opencode_binary(self.config.opencode_bin)
-        cmd = [
+    def _serve_command(self, binary: str) -> list[str]:
+        return [
             binary,
             "serve",
             "--port",
@@ -234,7 +233,10 @@ class DaemonManager:
             "--hostname",
             self.config.opencode_hostname,
         ]
-        popen_kwargs: dict[str, object] = {
+
+    @staticmethod
+    def _popen_kwargs(target_cwd: Path) -> dict[str, object]:
+        kwargs: dict[str, object] = {
             "cwd": str(target_cwd),
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
@@ -245,11 +247,16 @@ class DaemonManager:
             "bufsize": 1,
         }
         if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
-            popen_kwargs["start_new_session"] = True
+            kwargs["start_new_session"] = True
+        return kwargs
 
-        proc = self._spawn_fn(cmd, **popen_kwargs)
+    async def _spawn_and_probe_locked(self, target_cwd: Path) -> None:
+        self._cleanup_orphan_pid()
+        self._state = DaemonState.SPAWNING
+        binary = resolve_opencode_binary(self.config.opencode_bin)
+        proc = self._spawn_fn(self._serve_command(binary), **self._popen_kwargs(target_cwd))
         self._process = proc
         self._cwd = target_cwd
         self._write_pid_file(proc.pid)
@@ -264,6 +271,20 @@ class DaemonManager:
 
         self._state = DaemonState.PROBING
         await self._wait_until_ready()
+
+    @staticmethod
+    def _parse_startup_line(
+        line: str, port: int | None, password: str | None
+    ) -> tuple[int | None, str | None]:
+        if port is None:
+            match_port = _PORT_RE.search(line)
+            if match_port:
+                port = int(match_port.group(1))
+        if password is None:
+            match_pw = _PASSWORD_RE.search(line)
+            if match_pw:
+                password = match_pw.group(1)
+        return port, password
 
     async def _intercept_stdout(self, proc: subprocess.Popen[str]) -> tuple[int, str]:
         """Read stdout lines until both ephemeral port and password are captured."""
@@ -288,15 +309,7 @@ class DaemonManager:
                 await asyncio.sleep(0.05)
                 continue
 
-            if port is None:
-                match_port = _PORT_RE.search(line)
-                if match_port:
-                    port = int(match_port.group(1))
-            if password is None:
-                match_pw = _PASSWORD_RE.search(line)
-                if match_pw:
-                    password = match_pw.group(1)
-
+            port, password = self._parse_startup_line(line, port, password)
             if port is not None and password is not None:
                 # Keep draining stdout in background so the child never blocks on pipe writes.
                 self._stdout_task = asyncio.create_task(self._drain_stream(proc.stdout))
@@ -363,7 +376,7 @@ class DaemonManager:
         self._state = DaemonState.STOPPED
 
     def _cleanup_orphan_pid(self) -> None:
-        _cleanup_orphan_pid_file(self.config.pid_file, terminate_fn=_terminate_pid)
+        cleanup_orphan_pid(self.config.pid_file, terminate_fn=_terminate_pid)
 
     def _write_pid_file(self, pid: int) -> None:
         write_pid_file(self.config.pid_file, pid)
