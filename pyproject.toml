@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 agy-opencode-mcp = "agy_opencode_mcp.server:main"
+agy-opencode = "agy_opencode_mcp.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

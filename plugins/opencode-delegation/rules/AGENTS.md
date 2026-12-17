@@ -6,13 +6,13 @@ description: Delegation trigger and Git repository guardrail for using OpenCode 
 
 ## When to Delegate
 
-Read and follow the `opencode-delegation` skill and prefer `delegate_build` / `delegate_discover` (`agy-opencode-delegation` MCP) over direct inline edits whenever a task:
+When `delegate_build` / `delegate_discover` are enabled and available in the current session, read and follow the `opencode-delegation` skill and prefer those `agy-opencode-delegation` MCP tools over direct inline edits whenever a task:
 - Touches multiple files.
 - Requires creating new coding script(s) or document(s).
 - Implements a new feature, mechanical refactor, or adds/fixes tests (especially test-fix loops).
 - Requires multi-file codebase discovery or tracing call sites across modules (`delegate_discover`).
 
-Edit directly only for single-file surgical fixes, trivial config tweaks, or when the user explicitly asks to edit inline.
+Edit directly only for single-file surgical fixes, trivial config tweaks, when the user explicitly asks to edit inline, or when the delegation tools are currently disabled. When disabled, the user can re-enable them via the `opencode-delegation` skill Step 0 (`opencode_server_control(action="enable")`) or the `agy-opencode enable` CLI, and disable them again via the `opencode-delegator-off` skill (`/opencode-delegator-off`).
 
 ## Git Repository Guardrail
 

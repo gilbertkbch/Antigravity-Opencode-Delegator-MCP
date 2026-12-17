@@ -233,6 +233,75 @@ def test_uninstall_plugin_rejects_non_directory(tmp_path: Path) -> None:
     assert destination.is_file()
 
 
+def test_uninstall_skill_removes_directory_and_is_idempotent(tmp_path: Path) -> None:
+    destination = tmp_path / "skills" / uninstall.PLUGIN_NAME
+    destination.mkdir(parents=True)
+    (destination / "SKILL.md").write_text("# skill", encoding="utf-8")
+
+    result = uninstall.uninstall_skill(destination)
+    assert "Removed standalone skill" in result
+    assert not destination.exists()
+
+    second = uninstall.uninstall_skill(destination)
+    assert "already absent" in second
+
+
+def test_uninstall_skill_dry_run_leaves_directory(tmp_path: Path) -> None:
+    destination = tmp_path / "skills" / uninstall.PLUGIN_NAME
+    destination.mkdir(parents=True)
+    (destination / "SKILL.md").write_text("# skill", encoding="utf-8")
+
+    result = uninstall.uninstall_skill(destination, dry_run=True)
+
+    assert "Would remove standalone skill" in result
+    assert (destination / "SKILL.md").is_file()
+
+
+def test_uninstall_skill_rejects_non_directory(tmp_path: Path) -> None:
+    destination = tmp_path / "skill"
+    destination.write_text("file", encoding="utf-8")
+
+    with pytest.raises(uninstall.UninstallError, match="not a directory"):
+        uninstall.uninstall_skill(destination)
+
+    assert destination.is_file()
+
+
+def test_uninstall_state_file_removes_file_and_is_idempotent(tmp_path: Path) -> None:
+    state_file = tmp_path / "config" / "agy-opencode-state.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text('{"enabled": false}\n', encoding="utf-8")
+
+    result = uninstall.uninstall_state_file(state_file)
+    assert "Removed delegator state file" in result
+    assert not state_file.exists()
+
+    second = uninstall.uninstall_state_file(state_file)
+    assert "already absent" in second
+
+
+def test_uninstall_state_file_dry_run_leaves_file(tmp_path: Path) -> None:
+    state_file = tmp_path / "config" / "agy-opencode-state.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text('{"enabled": false}\n', encoding="utf-8")
+
+    result = uninstall.uninstall_state_file(state_file, dry_run=True)
+
+    assert "Would remove delegator state file" in result
+    assert state_file.is_file()
+    assert state_file.read_text(encoding="utf-8") == '{"enabled": false}\n'
+
+
+def test_uninstall_state_file_rejects_directory(tmp_path: Path) -> None:
+    state_file = tmp_path / "state-dir"
+    state_file.mkdir()
+
+    with pytest.raises(uninstall.UninstallError, match="is a directory"):
+        uninstall.uninstall_state_file(state_file)
+
+    assert state_file.is_dir()
+
+
 def test_uninstall_mcp_cache_removes_directory_and_is_idempotent(tmp_path: Path) -> None:
     cache_dir = tmp_path / "antigravity" / "mcp" / uninstall.SERVER_NAME
     cache_dir.mkdir(parents=True)
@@ -403,6 +472,8 @@ def test_main_dry_run_uses_no_filesystem_writes(
     monkeypatch.setattr(uninstall, "EGG_INFO_DIR", tmp_path / "missing-egg-info")
     config_path = tmp_path / "home" / "mcp_config.json"
     plugin_dir = tmp_path / "home" / "plugins" / uninstall.PLUGIN_NAME
+    skill_dir = tmp_path / "home" / "skills" / uninstall.PLUGIN_NAME
+    state_file = tmp_path / "home" / "agy-opencode-state.json"
     mcp_cache_dir = tmp_path / "home" / "antigravity" / "mcp" / uninstall.SERVER_NAME
 
     result = uninstall.main(
@@ -413,6 +484,10 @@ def test_main_dry_run_uses_no_filesystem_writes(
             str(config_path),
             "--plugin-dir",
             str(plugin_dir),
+            "--skill-dir",
+            str(skill_dir),
+            "--state-file",
+            str(state_file),
             "--mcp-cache-dir",
             str(mcp_cache_dir),
         ]
@@ -438,12 +513,22 @@ def test_main_defaults_to_gemini_config_dir(
         recorded["plugin_dir"] = destination
         return "dry-run"
 
+    def fake_uninstall_skill(destination: Path, *, dry_run: bool = False) -> str:
+        recorded["skill_dir"] = destination
+        return "dry-run"
+
+    def fake_uninstall_state_file(state_file: Path, *, dry_run: bool = False) -> str:
+        recorded["state_file"] = state_file
+        return "dry-run"
+
     def fake_uninstall_mcp_cache(cache_dir: Path, *, dry_run: bool = False) -> str:
         recorded["mcp_cache_dir"] = cache_dir
         return "dry-run"
 
     monkeypatch.setattr(uninstall, "uninstall_mcp_config", fake_uninstall_mcp_config)
     monkeypatch.setattr(uninstall, "uninstall_plugin", fake_uninstall_plugin)
+    monkeypatch.setattr(uninstall, "uninstall_skill", fake_uninstall_skill)
+    monkeypatch.setattr(uninstall, "uninstall_state_file", fake_uninstall_state_file)
     monkeypatch.setattr(uninstall, "uninstall_mcp_cache", fake_uninstall_mcp_cache)
 
     result = uninstall.main(["--dry-run"])
@@ -452,6 +537,12 @@ def test_main_defaults_to_gemini_config_dir(
     assert recorded["config_path"] == fake_home / ".gemini" / "config" / "mcp_config.json"
     assert recorded["plugin_dir"] == (
         fake_home / ".gemini" / "config" / "plugins" / uninstall.PLUGIN_NAME
+    )
+    assert recorded["skill_dir"] == (
+        fake_home / ".gemini" / "config" / "skills" / uninstall.PLUGIN_NAME
+    )
+    assert recorded["state_file"] == (
+        fake_home / ".gemini" / "config" / "agy-opencode-state.json"
     )
     assert recorded["mcp_cache_dir"] == (
         fake_home / ".gemini" / "antigravity" / "mcp" / uninstall.SERVER_NAME
@@ -469,6 +560,8 @@ def test_main_removes_venv_only_when_requested(
     monkeypatch.setattr(uninstall, "EGG_INFO_DIR", egg_info)
     config_path = tmp_path / "config" / "mcp_config.json"
     plugin_dir = tmp_path / "plugin"
+    skill_dir = tmp_path / "skill"
+    state_file = tmp_path / "state.json"
     mcp_cache_dir = tmp_path / "mcp_cache"
 
     default_result = uninstall.main(
@@ -477,6 +570,10 @@ def test_main_removes_venv_only_when_requested(
             str(config_path),
             "--plugin-dir",
             str(plugin_dir),
+            "--skill-dir",
+            str(skill_dir),
+            "--state-file",
+            str(state_file),
             "--mcp-cache-dir",
             str(mcp_cache_dir),
         ]
@@ -492,6 +589,10 @@ def test_main_removes_venv_only_when_requested(
             str(config_path),
             "--plugin-dir",
             str(plugin_dir),
+            "--skill-dir",
+            str(skill_dir),
+            "--state-file",
+            str(state_file),
             "--mcp-cache-dir",
             str(mcp_cache_dir),
         ]
@@ -515,6 +616,10 @@ def test_main_returns_error_for_invalid_config(
             str(config_path),
             "--plugin-dir",
             str(tmp_path / "plugin"),
+            "--skill-dir",
+            str(tmp_path / "skill"),
+            "--state-file",
+            str(tmp_path / "state.json"),
             "--mcp-cache-dir",
             str(tmp_path / "mcp_cache"),
         ]

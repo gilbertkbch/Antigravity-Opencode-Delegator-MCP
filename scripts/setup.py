@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVER_NAME = "agy-opencode-delegation"
 PLUGIN_NAME = "opencode-delegation"
 PLUGIN_SOURCE = REPO_ROOT / "plugins" / PLUGIN_NAME
+SKILL_SOURCE = REPO_ROOT / "skills" / PLUGIN_NAME
 DEFAULT_ENV = {
     "OPENCODE_PORT": "0",
     "OPENCODE_AUTO_SERVE": "true",
@@ -186,43 +187,43 @@ def _tree_files(root: Path) -> dict[str, bytes]:
     }
 
 
-def install_plugin(
+def _install_directory(
     source: Path,
     destination: Path,
     *,
+    label: str,
+    noun: str,
+    required: Sequence[Path],
     force: bool = False,
     dry_run: bool = False,
 ) -> str:
-    """Install the plugin through a staging directory and retain any backup."""
-    required = (
-        source / "plugin.json",
-        source / "skills" / PLUGIN_NAME / "SKILL.md",
-    )
+    """Install a directory tree through a staging directory and retain any backup."""
+    title = label[0].upper() + label[1:]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
-        raise SetupError(f"Companion plugin is incomplete; missing: {', '.join(missing)}")
+        raise SetupError(f"{title} is incomplete; missing: {', '.join(missing)}")
 
     if destination.is_symlink():
-        raise SetupError(f"Refusing to replace a symlinked plugin directory: {destination}")
+        raise SetupError(f"Refusing to replace a symlinked {noun} directory: {destination}")
     if destination.exists():
         if not destination.is_dir():
-            raise SetupError(f"Plugin destination is not a directory: {destination}")
+            raise SetupError(f"{title} destination is not a directory: {destination}")
         if _tree_files(source) == _tree_files(destination):
-            return f"Companion plugin is already current: {destination}"
+            return f"{title} is already current: {destination}"
         if not force:
             raise SetupError(
-                f"Plugin already exists with different content: {destination}. "
+                f"{title} already exists with different content: {destination}. "
                 "Use --force to back it up and replace it."
             )
 
     if dry_run:
-        return f"Would install companion plugin: {destination}"
+        return f"Would install {label}: {destination}"
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging_parent = Path(
-        tempfile.mkdtemp(prefix=".opencode-delegation-", dir=str(destination.parent))
+        tempfile.mkdtemp(prefix=f".{PLUGIN_NAME}-", dir=str(destination.parent))
     )
-    staging = staging_parent / PLUGIN_NAME
+    staging = staging_parent / destination.name
     backup: Path | None = None
     try:
         shutil.copytree(source, staging)
@@ -232,7 +233,7 @@ def install_plugin(
                 _rename_with_retry(destination, backup)
             except PermissionError as exc:
                 raise SetupError(
-                    f"Could not back up existing plugin directory {destination} "
+                    f"Could not back up existing {noun} directory {destination} "
                     f"(access denied; close any program using it and retry): {exc}"
                 ) from exc
         try:
@@ -251,8 +252,50 @@ def install_plugin(
         shutil.rmtree(staging_parent, ignore_errors=True)
 
     if backup is not None:
-        print(f"Backed up companion plugin: {backup}")
-    return f"Installed companion plugin: {destination}"
+        print(f"Backed up {label}: {backup}")
+    return f"Installed {label}: {destination}"
+
+
+def install_plugin(
+    source: Path,
+    destination: Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """Install the companion plugin through a staging directory and retain any backup."""
+    return _install_directory(
+        source,
+        destination,
+        label="companion plugin",
+        noun="plugin",
+        required=(
+            source / "plugin.json",
+            source / "rules" / "AGENTS.md",
+            source / "skills" / "opencode-delegator-off" / "SKILL.md",
+        ),
+        force=force,
+        dry_run=dry_run,
+    )
+
+
+def install_skill(
+    source: Path,
+    destination: Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+) -> str:
+    """Install the standalone opencode-delegation skill through a staging directory."""
+    return _install_directory(
+        source,
+        destination,
+        label="standalone skill",
+        noun="skill",
+        required=(source / "SKILL.md",),
+        force=force,
+        dry_run=dry_run,
+    )
 
 
 def _git_root(target: Path) -> Path:
@@ -418,6 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config-path", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--plugin-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--skill-dir", type=Path, help=argparse.SUPPRESS)
     return parser
 
 
@@ -445,6 +489,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.plugin_dir
             or Path.home() / ".gemini" / "config" / "plugins" / PLUGIN_NAME
         ).expanduser()
+        skill_dir = (
+            args.skill_dir
+            or Path.home() / ".gemini" / "config" / "skills" / PLUGIN_NAME
+        ).expanduser()
         print(
             install_mcp_config(
                 config_path,
@@ -462,6 +510,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
         )
+        print(
+            install_skill(
+                SKILL_SOURCE,
+                skill_dir,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+        )
         for target in args.target_repo:
             print(update_target_gitignore(target, dry_run=args.dry_run))
     except SetupError as exc:
@@ -473,8 +529,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"MCP configuration: {config_path}")
     print(f"MCP timeoutSeconds: {args.timeout_seconds}")
     print(f"Companion plugin: {plugin_dir}")
+    print(f"Standalone skill: {skill_dir}")
     if not args.dry_run:
-        print("Restart Antigravity to load the MCP server and companion plugin.")
+        print("Restart Antigravity to load the MCP server, companion plugin, and standalone skill.")
     print("OpenCode CLI installation and provider authentication remain a separate prerequisite.")
     return 0
 

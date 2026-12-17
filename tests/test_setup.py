@@ -117,8 +117,9 @@ def test_plugin_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -
     installed_manifest = destination / "plugin.json"
     original = installed_manifest.read_bytes()
     assert installed_manifest.is_file()
-    assert (destination / "skills" / setup.PLUGIN_NAME / "SKILL.md").is_file()
     assert (destination / "rules" / "AGENTS.md").is_file()
+    assert (destination / "skills" / "opencode-delegator-off" / "SKILL.md").is_file()
+    assert not (destination / "skills" / setup.PLUGIN_NAME).exists()
 
     result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)
     assert "already current" in result
@@ -135,15 +136,42 @@ def test_plugin_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -
     assert (backups[0] / "plugin.json").read_text(encoding="utf-8") == "locally changed"
 
 
+def test_skill_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -> None:
+    destination = tmp_path / "skills" / setup.PLUGIN_NAME
+    setup.install_skill(setup.SKILL_SOURCE, destination)
+    installed_skill = destination / "SKILL.md"
+    original = installed_skill.read_bytes()
+    assert installed_skill.is_file()
+    assert "opencode_server_control" in installed_skill.read_text(encoding="utf-8")
+
+    result = setup.install_skill(setup.SKILL_SOURCE, destination)
+    assert "already current" in result
+    assert not list(destination.parent.glob(f"{setup.PLUGIN_NAME}.backup-*"))
+
+    installed_skill.write_text("locally changed", encoding="utf-8")
+    with pytest.raises(setup.SetupError, match="--force"):
+        setup.install_skill(setup.SKILL_SOURCE, destination)
+
+    setup.install_skill(setup.SKILL_SOURCE, destination, force=True)
+    assert installed_skill.read_bytes() == original
+    backups = list(destination.parent.glob(f"{setup.PLUGIN_NAME}.backup-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "SKILL.md").read_text(encoding="utf-8") == "locally changed"
+
+
 def test_dry_run_writes_neither_config_nor_plugin(tmp_path: Path) -> None:
     config_path = tmp_path / "nested" / "mcp_config.json"
     plugin_dir = tmp_path / "plugins" / setup.PLUGIN_NAME
+    skill_dir = tmp_path / "skills" / setup.PLUGIN_NAME
     setup.install_mcp_config(config_path, tmp_path / "server", dry_run=True)
     setup.install_plugin(setup.PLUGIN_SOURCE, plugin_dir, dry_run=True)
+    setup.install_skill(setup.SKILL_SOURCE, skill_dir, dry_run=True)
     assert not config_path.exists()
     assert not config_path.parent.exists()
     assert not plugin_dir.exists()
     assert not plugin_dir.parent.exists()
+    assert not skill_dir.exists()
+    assert not skill_dir.parent.exists()
 
 
 def test_target_gitignore_update_is_scoped_and_idempotent(tmp_path: Path) -> None:
@@ -188,8 +216,17 @@ def test_main_dry_run_uses_no_filesystem_writes(
     )
     config_path = tmp_path / "home" / "mcp_config.json"
     plugin_dir = tmp_path / "home" / "plugin"
+    skill_dir = tmp_path / "home" / "skill"
     result = setup.main(
-        ["--dry-run", "--config-path", str(config_path), "--plugin-dir", str(plugin_dir)]
+        [
+            "--dry-run",
+            "--config-path",
+            str(config_path),
+            "--plugin-dir",
+            str(plugin_dir),
+            "--skill-dir",
+            str(skill_dir),
+        ]
     )
     assert result == 0
     assert not (tmp_path / "home").exists()
@@ -226,14 +263,22 @@ def test_main_defaults_to_gemini_config_dir(
         recorded["plugin_dir"] = destination
         return "dry-run"
 
+    def fake_install_skill(
+        source: Path, destination: Path, *, force: bool = False, dry_run: bool = False
+    ) -> str:
+        recorded["skill_dir"] = destination
+        return "dry-run"
+
     monkeypatch.setattr(setup, "install_mcp_config", fake_install_mcp_config)
     monkeypatch.setattr(setup, "install_plugin", fake_install_plugin)
+    monkeypatch.setattr(setup, "install_skill", fake_install_skill)
 
     result = setup.main(["--dry-run"])
     assert result == 0
     assert recorded["config_path"] == fake_home / ".gemini" / "config" / "mcp_config.json"
     assert recorded["timeout_seconds"] == 3600
     assert recorded["plugin_dir"] == fake_home / ".gemini" / "config" / "plugins" / setup.PLUGIN_NAME
+    assert recorded["skill_dir"] == fake_home / ".gemini" / "config" / "skills" / setup.PLUGIN_NAME
 
 
 def test_incompatible_venv_requires_explicit_recreate(
@@ -289,7 +334,8 @@ def test_plugin_install_falls_back_to_copy_on_persistent_staging_rename_error(
     result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)
     assert "Installed companion plugin" in result
     assert (destination / "plugin.json").is_file()
-    assert (destination / "skills" / setup.PLUGIN_NAME / "SKILL.md").is_file()
+    assert (destination / "rules" / "AGENTS.md").is_file()
+    assert (destination / "skills" / "opencode-delegator-off" / "SKILL.md").is_file()
     assert not list(destination.parent.glob(".opencode-delegation-*"))
 
 
