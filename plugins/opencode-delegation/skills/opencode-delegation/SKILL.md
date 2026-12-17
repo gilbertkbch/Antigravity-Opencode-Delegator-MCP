@@ -18,7 +18,7 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 1. **Precise `objective`**: state the exact functional requirement in 1–2 sentences. Never send loose conversational prompts.
 2. **Smallest `target_files` set**: list only the exact files in `modify` and `create`, placing reference files in `read_only`. The server's git Scope Guard rejects out-of-scope edits and skips verification.
 3. **Explicit `invariants`**: name edge cases, error codes, security rules, or backward-compatibility constraints the worker must preserve.
-4. **Real `verification.command`**: provide a deterministic command (`pytest -q`, `npm test`, etc.). The server runs it independently after the Scope Guard passes, truncates the output tail, and redacts runtime secrets before returning or archiving it.
+4. **Real `verification.command`**: provide a deterministic command (`pytest -q`, `npm test`, etc.). The server (harness) owns verification: it runs the command independently after the Scope Guard passes, truncates the output tail, and redacts runtime secrets before returning or archiving it. The worker is told not to run the full suite itself, so keep the command as targeted as the change allows.
 5. **Explicit `directory` when the server working directory differs**: if the target repository is not the MCP server's working directory, pass `directory` (absolute git repo root) so validation, the Scope Guard, verification, and the worker session all run in the right workspace.
 
 ## Model Selection & Rate-Limit Fallback
@@ -38,14 +38,21 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 ## Session Continuity (`session_id`)
 
 - Omit `session_id` on the first turn to start a fresh OpenCode SQLite session.
-- Pass the returned `session_id` back to `delegate_build` (or `delegate_discover`) on subsequent turns so the worker retains prior reasoning without cold-start overhead.
+- **Default:** pass the returned `session_id` back to `delegate_build` (or `delegate_discover`) for related follow-ups so the worker retains prior reasoning without cold-start overhead. This includes a clean `verification_failed` turn (`telemetry.wrapup: false`) in a test-fix loop.
+- **Start a fresh session** (omit `session_id`) with a compact handoff digest (≤ 3 KB: goal, decisions, files touched, and the prior report's `## Not checked` / `## Suggested next turn` items) whenever ANY of these hold:
+  - `telemetry.recommend_fresh_session` is `true` (`peak_context_tokens >= 250000`, or the prior exit was `timeout`, `aborted`, `partial`, or `failed`, or the turn wrapped up);
+  - you are switching to an unrelated task, or moving to the next split slice of a large audit/build;
+  - you are dispatching tasks in parallel (never share one `session_id` across concurrent calls).
+- **Split wide scopes** by contract domain or dependency stage when the expected output approaches `limits.max_output_chars` or the work touches many specs/files.
+- The server never rotates a caller-supplied `session_id`; choosing a fresh session is always your decision.
 - Scope is **never sticky**: re-authorize only the files needed for the current turn (for example, omit test files when fixing implementation code in iteration 2 of a test-fix loop).
 
 ## Server Lifecycle, Timeouts & Heartbeats
 
 - The server auto-spawns `opencode serve` for the target `directory` with **up to 3 startup attempts** (exponential backoff) and returns `status: "failed"` if all attempts fail.
 - With `OPENCODE_AUTO_SERVE=false`, it never spawns implicitly: it reuses an already-running daemon for the same directory or **fails fast** with an actionable error. Start it explicitly with `opencode_server_control` `action="restart"`, or leave auto-serve enabled.
-- **Long-running turns & keep-alive**: `setup.py` registers `"timeoutSeconds"` in `mcp_config.json` (default `3600`s; configurable via `--timeout-seconds`, including `-1` for no timeout) so Antigravity's default 3-minute MCP tool-call limit does not cut off long turns; `limits.wall_clock_s` defaults to `1200`s (20 min; ceiling `7200`s), `limits.max_output_chars` defaults to `10000` (ceiling `20000`), and `verification.timeout_s` defaults to `300`s (5 min). `wall_clock_s` pauses indefinitely while waiting on interactive user prompts, and `_run_turn_streamed` emits periodic `notifications/progress` heartbeats (~every 30s) when SSE is quiet.
+- **Long-running turns & keep-alive**: `setup.py` registers `"timeoutSeconds"` in `mcp_config.json` (default `3600`s; configurable via `--timeout-seconds`, including `-1` for no timeout) so Antigravity's default 3-minute MCP tool-call limit does not cut off long turns; `limits.wall_clock_s` defaults to `1200`s (20 min; ceiling `7200`s), `limits.max_output_chars` defaults to `10000` (ceiling `20000`), and `verification.timeout_s` defaults to `300`s (5 min). `wall_clock_s` pauses indefinitely while waiting on interactive user prompts, and the turn runner emits periodic `notifications/progress` heartbeats (~every 30s) when SSE is quiet.
+- **Soft-deadline wrap-up**: near the end of `wall_clock_s` (at `min(80%, wall_clock_s - 90s)`, reserve capped at 25%; inactive below 60s) the server interrupts the worker and asks the same session for a text-only synthesis, so an over-scoped turn returns a partial report instead of nothing. The hard deadline still applies.
 
 ## OpenCode Interactive Prompts (`permission.asked` & `form.created`)
 
@@ -57,5 +64,6 @@ Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_disc
 
 ## Escalation & Cost Discipline
 
-- **On `scope_violation`, `verification_failed`, `timeout`, or `failed`**: **STOP** automated retries. Present the structured JSON result and `artifact_path` (`.agents/opencode/sessions/<session_id>.md` or `.agents/discovery/...`) to the user so they can inspect the working tree and decide next steps. Never silently revert or rewrite worker edits.
-- **Check `token_usage`** in each response to decide whether to continue the hot session or pause.
+- **On `scope_violation`, `verification_failed`, `timeout`, or `failed`**: **STOP** automated retries. Present the structured JSON result and `artifact_path` (`.agents/opencode/sessions/<session_id>.md` or `.agents/discovery/...`) to the user so they can inspect the working tree and decide next steps. Never silently revert or rewrite worker edits. (`verification_failed` with `telemetry.wrapup: true` means verification failed after a soft-deadline wrap-up; the same STOP rule applies.)
+- **On `partial`** (soft-deadline wrap-up; verification passed for builds): do not resend the same order. Continue the remaining `## Not checked` / `## Suggested next turn` items in a **fresh** session with a handoff digest, splitting further if needed.
+- **Check `telemetry`** in each response: `recommend_fresh_session` drives session reuse (see above); a high `verification_elapsed_s` means you should pick a narrower `verification.command`; `worker_elapsed_s` near `wall_clock_s` means the next order should be smaller.

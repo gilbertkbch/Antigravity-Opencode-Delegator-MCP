@@ -11,6 +11,7 @@ from .models import (
     ServerControlResult,
     TargetFiles,
     TokenUsage,
+    TurnTelemetry,
     VerificationResult,
     VerificationSpec,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "ServerControlResult",
     "TargetFiles",
     "TokenUsage",
+    "TurnTelemetry",
     "ValidatedBuildOrder",
     "ValidatedDiscoverOrder",
     "ValidationError",

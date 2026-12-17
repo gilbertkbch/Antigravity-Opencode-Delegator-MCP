@@ -18,6 +18,7 @@ from ...contract.models import (
     PendingInteraction,
     ServerControlResult,
     TargetFiles,
+    TurnTelemetry,
     VerificationResult,
     VerificationSpec,
 )
@@ -37,6 +38,7 @@ from ...stream.sanitize import sanitize_text
 from ...stream.token_guard import ProgressCallback, TokenGuard
 from ...util.git import snapshot_working_tree
 from ...util.locks import SessionLockManager
+from .prompts import build_discover_prompt, build_worker_prompt
 from .results import (
     TurnOutcome,
     finalize_build_turn,
@@ -47,62 +49,13 @@ from .turns import (
     DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
     DEFAULT_FALLBACK_POLL_INTERVAL_S,
     DEFAULT_HEARTBEAT_INTERVAL_S,
+    BudgetPolicy,
     StreamOutcome,
     TurnRunner,
     send_interaction_reply,
 )
 
 ValidatedOrder = ValidatedBuildOrder | ValidatedDiscoverOrder
-
-
-def build_worker_prompt(order: ValidatedBuildOrder) -> str:
-    """Format a validated mutating work order into a strict worker prompt."""
-    lines = [
-        "Execute this scoped work order strictly inside the authorized files.",
-        f"Working directory: {order.repo_root}",
-        "",
-        "## Objective",
-        order.objective,
-        "",
-        "## Authorized Target Files (STRICT)",
-        f"- Modify ONLY: {order.modify or ['(none)']}",
-        f"- Create ONLY: {order.create or ['(none)']}",
-        f"- Read-only reference: {order.read_only or ['(none)']}",
-        "Do NOT create, edit, or delete any file outside Modify and Create.",
-    ]
-    if order.invariants:
-        lines.append("")
-        lines.append("## Behavioral Invariants")
-        lines.extend(f"- {inv}" for inv in order.invariants)
-    lines.extend(
-        [
-            "",
-            "## Verification Command",
-            f"Run `{order.verification.command}` to self-check before finishing.",
-            "End with a concise executive summary of the exact changes and test results.",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def build_discover_prompt(order: ValidatedDiscoverOrder) -> str:
-    """Format a read-only discovery prompt."""
-    lines = [
-        "Perform READ-ONLY codebase discovery. Do NOT modify, create, or delete any file.",
-        f"Working directory: {order.repo_root}",
-        "",
-        "## Discovery Objective",
-        order.objective,
-    ]
-    if order.read_only:
-        lines.extend(["", "## Suggested Starting Paths", *[f"- {p}" for p in order.read_only]])
-    lines.extend(
-        [
-            "",
-            "Return concise, structured findings citing exact file paths and symbol names.",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def format_needs_input_summary(interaction: PendingInteraction) -> str:
@@ -148,6 +101,7 @@ class _PausedTurn:
     guard: TokenGuard
     secrets: list[str]
     pending_interaction: PendingInteraction
+    worker_elapsed_s: float = 0.0
 
 
 class DelegationService:
@@ -169,12 +123,18 @@ class DelegationService:
         self.client = client
         self.locks = locks or SessionLockManager()
         self._paused_turns: dict[str, _PausedTurn] = {}
+        budget_policy = BudgetPolicy(
+            enabled=self.config.governor_enabled,
+            soft_deadline_fraction=self.config.soft_deadline_fraction,
+            wrapup_reserve_s=float(self.config.wrapup_reserve_s),
+        )
         self._turn_runner = TurnRunner(
             daemon,
             client,
             heartbeat_interval_s=self.DEFAULT_HEARTBEAT_INTERVAL_S,
             fallback_poll_interval_s=self.DEFAULT_FALLBACK_POLL_INTERVAL_S,
             broken_sse_poll_interval_s=self.DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
+            budget_policy=budget_policy,
         )
 
     @property
@@ -235,6 +195,7 @@ class DelegationService:
                     status="failed",
                     session_id=session_id or "",
                     verification_results=VerificationResult(command=verification.command, skipped=True),
+                    telemetry=TurnTelemetry(recommend_fresh_session=True),
                     summary=sanitize_text(str(exc), self.daemon.credentials.secret_values()),
                 ),
                 True,
@@ -248,7 +209,7 @@ class DelegationService:
                     session_id=order.session_id,
                     repo_root=order.repo_root,
                     title=order.objective[:80],
-                    prompt_text=build_worker_prompt(order),
+                    prompt_text=build_worker_prompt(order, shell=self.config.worker_shell),
                     model=order.model,
                     limits=order.limits,
                     authorized_paths=authorized_paths,
@@ -267,6 +228,7 @@ class DelegationService:
                         status="failed",
                         session_id=order.session_id or "",
                         verification_results=VerificationResult(command=order.verification.command, skipped=True),
+                        telemetry=TurnTelemetry(recommend_fresh_session=True),
                         summary=self._format_transport_error(exc, order.model),
                     ),
                     True,
@@ -301,6 +263,7 @@ class DelegationService:
                 DiscoveryResult(
                     status="failed",
                     session_id=session_id or "",
+                    telemetry=TurnTelemetry(recommend_fresh_session=True),
                     summary=sanitize_text(str(exc), self.daemon.credentials.secret_values()),
                 ),
                 True,
@@ -313,7 +276,7 @@ class DelegationService:
                     session_id=order.session_id,
                     repo_root=order.repo_root,
                     title=f"discover: {order.objective[:70]}",
-                    prompt_text=build_discover_prompt(order),
+                    prompt_text=build_discover_prompt(order, shell=self.config.worker_shell),
                     model=order.model,
                     limits=order.limits,
                     authorized_paths=[],
@@ -331,6 +294,7 @@ class DelegationService:
                     DiscoveryResult(
                         status="failed",
                         session_id=order.session_id or "",
+                        telemetry=TurnTelemetry(recommend_fresh_session=True),
                         summary=self._format_transport_error(exc, order.model),
                     ),
                     True,
@@ -478,15 +442,18 @@ class DelegationService:
                     prompt_text=None,
                     model=paused.order.model,
                     wall_clock_s=paused.remaining_wall_clock_s,
+                    budget_wall_clock_s=float(paused.order.limits.wall_clock_s),
                     repo_root=paused.order.repo_root,
                     guard=paused.guard,
                     on_progress=on_progress,
                     on_interaction=on_interaction,
                     initial_since_ts=paused.since_ts,
                 )
+                stream.worker_elapsed_s += paused.worker_elapsed_s
                 if stream.pending_interaction is not None:
                     paused.pending_interaction = stream.pending_interaction
                     paused.remaining_wall_clock_s = stream.remaining_wall_clock_s
+                    paused.worker_elapsed_s = stream.worker_elapsed_s
                     self._paused_turns[cleaned_sid] = paused
                     res = self._needs_input_result(paused.order, cleaned_sid, stream.pending_interaction)
                     return res.model_dump(), False
@@ -542,6 +509,7 @@ class DelegationService:
             prompt_text=prompt_text,
             model=model,
             wall_clock_s=float(limits.wall_clock_s),
+            budget_wall_clock_s=float(limits.wall_clock_s),
             repo_root=repo_root,
             guard=guard,
             on_progress=on_progress,
@@ -560,6 +528,9 @@ class DelegationService:
                 pre_snapshot=pre_snapshot,
                 pending_interaction=stream.pending_interaction,
                 remaining_wall_clock_s=stream.remaining_wall_clock_s,
+                worker_elapsed_s=stream.worker_elapsed_s,
+                wrapped_up=stream.wrapped_up,
+                wrapup_at_s=stream.wrapup_at_s,
             )
 
         return await self._build_turn_outcome(
@@ -603,6 +574,9 @@ class DelegationService:
             pre_snapshot=pre_snapshot,
             pending_interaction=None,
             remaining_wall_clock_s=stream.remaining_wall_clock_s,
+            worker_elapsed_s=stream.worker_elapsed_s,
+            wrapped_up=stream.wrapped_up,
+            wrapup_at_s=stream.wrapup_at_s,
         )
 
     def _record_paused_turn(
@@ -621,6 +595,7 @@ class DelegationService:
             guard=turn.guard,
             secrets=turn.secrets,
             pending_interaction=turn.pending_interaction,
+            worker_elapsed_s=turn.worker_elapsed_s,
         )
 
     @staticmethod

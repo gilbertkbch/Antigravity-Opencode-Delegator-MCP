@@ -96,6 +96,9 @@ class TokenGuard:
     _is_idle: bool = False
     _interrupted: bool = False
     _error_message: str | None = None
+    _wrapup_at_s: float | None = None
+    _wrapup_since_ts: int | None = None
+    _wrapup_chunk_index: int = 0
     _interaction_queue: asyncio.Queue[PendingInteraction] = field(default_factory=asyncio.Queue)
     _seen_interactions: set[tuple[str, str]] = field(default_factory=set)
     _resolved_interactions: set[tuple[str, str]] = field(default_factory=set)
@@ -138,6 +141,30 @@ class TokenGuard:
         return self._error_message
 
     @property
+    def wrapped_up(self) -> bool:
+        """Whether a soft-deadline wrap-up has begun for this logical turn."""
+        return self._wrapup_since_ts is not None
+
+    @property
+    def wrapup_at_s(self) -> float | None:
+        """Elapsed seconds at which the soft-deadline wrap-up fired, if any."""
+        return self._wrapup_at_s
+
+    @property
+    def wrapup_since_ts(self) -> int | None:
+        """Millisecond timestamp when the wrap-up prompt was initiated, if any."""
+        return self._wrapup_since_ts
+
+    def begin_wrapup(self, *, wrapup_at_s: float, since_ts_ms: int) -> None:
+        """Record soft-deadline wrap-up state and clear governor-caused abort/error flags."""
+        self._wrapup_at_s = wrapup_at_s
+        self._wrapup_since_ts = since_ts_ms
+        self._wrapup_chunk_index = len(self._assistant_chunks)
+        self._is_idle = False
+        self._interrupted = False
+        self._error_message = None
+
+    @property
     def last_event_at(self) -> float:
         """Monotonic timestamp of the most recent SSE event processed for this session."""
         return self._last_event_at
@@ -157,6 +184,15 @@ class TokenGuard:
             self._progress_counter,
             f"-> [heartbeat] OpenCode session {self.session_id} working ({elapsed_s}s elapsed)",
         )
+
+    async def emit_notice(self, message: str, on_progress: ProgressCallback | None) -> None:
+        """Emit an unthrottled progress notice with a monotonically increasing progress value."""
+        if on_progress is None:
+            return
+        self._last_progress_at = time.monotonic()
+        self._last_breadcrumb = message
+        self._progress_counter += 1.0
+        await on_progress(self._progress_counter, sanitize_text(message, self.extra_secrets))
 
     async def feed_event(
         self,
@@ -291,14 +327,35 @@ class TokenGuard:
                 since_ts=since_ts,
                 extra_secrets=self.extra_secrets,
             )
-            if extracted_texts:
-                text_parts = extracted_texts
+            if self.wrapped_up and self._wrapup_since_ts is not None:
+                post_texts, _post_trace, _post_usage = extract_turn_from_messages(
+                    messages,
+                    since_ts=self._wrapup_since_ts,
+                    extra_secrets=self.extra_secrets,
+                )
+                seen = set(post_texts)
+                earlier_texts = [t for t in extracted_texts if t not in seen]
+                ordered_texts = [*post_texts, *earlier_texts]
+            else:
+                ordered_texts = extracted_texts
+            if ordered_texts:
+                text_parts = ordered_texts
             if extracted_trace:
                 trace = extracted_trace
             turn_usage = extracted_usage
 
         if not text_parts and self._assistant_chunks:
-            text_parts = ["".join(self._assistant_chunks)]
+            if self.wrapped_up:
+                post_chunks = self._assistant_chunks[self._wrapup_chunk_index :]
+                pre_chunks = self._assistant_chunks[: self._wrapup_chunk_index]
+                chunk_parts: list[str] = []
+                if post_chunks:
+                    chunk_parts.append("".join(post_chunks))
+                if pre_chunks:
+                    chunk_parts.append("".join(pre_chunks))
+                text_parts = chunk_parts
+            else:
+                text_parts = ["".join(self._assistant_chunks)]
 
         if isinstance(session_meta, dict) and turn_usage.input == 0 and turn_usage.output == 0:
             tokens = session_meta.get("tokens")

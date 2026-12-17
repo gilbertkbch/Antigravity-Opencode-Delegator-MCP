@@ -22,7 +22,14 @@ class VerificationSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    command: str = Field(..., min_length=1, description="Exact shell command re-run by the server after scope passes.")
+    command: str = Field(
+        ...,
+        min_length=1,
+        description=(
+            "Exact shell command the server (harness) runs independently after scope passes; "
+            "the worker does not run the full suite itself, so keep it targeted."
+        ),
+    )
     timeout_s: int = Field(default=300, ge=10, le=1800, description="Timeout in seconds for verification execution.")
 
 
@@ -70,6 +77,19 @@ class TokenUsage(BaseModel):
     cost_usd: float = Field(default=0.0, ge=0.0)
 
 
+class TurnTelemetry(BaseModel):
+    """Post-turn context, timing, and wrap-up telemetry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    peak_context_tokens: int = Field(default=0, ge=0)
+    session_turns: int = Field(default=0, ge=0)
+    recommend_fresh_session: bool = False
+    worker_elapsed_s: float = Field(default=0.0, ge=0.0)
+    verification_elapsed_s: float | None = None
+    wrapup: bool = False
+
+
 class PendingInteraction(BaseModel):
     """Normalized OpenCode permission or form interaction awaiting user input."""
 
@@ -98,12 +118,14 @@ class DelegationResult(BaseModel):
         "timeout",
         "aborted",
         "needs_input",
+        "partial",
     ]
     session_id: str
     files_changed: list[str] = Field(default_factory=list)
     scope_violations: list[str] = Field(default_factory=list)
     verification_results: VerificationResult
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    telemetry: TurnTelemetry = Field(default_factory=TurnTelemetry)
     summary: str
     artifact_path: str = ""
     pending_interaction: PendingInteraction | None = None
@@ -121,11 +143,13 @@ class DiscoveryResult(BaseModel):
         "timeout",
         "aborted",
         "needs_input",
+        "partial",
     ]
     session_id: str
     files_changed: list[str] = Field(default_factory=list)
     scope_violations: list[str] = Field(default_factory=list)
     token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    telemetry: TurnTelemetry = Field(default_factory=TurnTelemetry)
     summary: str
     artifact_path: str = ""
     pending_interaction: PendingInteraction | None = None

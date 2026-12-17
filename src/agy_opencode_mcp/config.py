@@ -21,6 +21,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -45,6 +55,10 @@ class ServerConfig:
     archive_dir: str
     default_directory: Path
     pid_file: Path
+    worker_shell: str = "auto"
+    governor_enabled: bool = True
+    soft_deadline_fraction: float = 0.8
+    wrapup_reserve_s: int = 90
 
     @classmethod
     def from_env(cls, default_directory: Path | None = None) -> "ServerConfig":
@@ -65,4 +79,8 @@ class ServerConfig:
             archive_dir=os.environ.get("DELEGATION_ARCHIVE_DIR", ".agents"),
             default_directory=root,
             pid_file=pid_dir / ".opencode-serve.pid",
+            worker_shell=(os.environ.get("DELEGATION_WORKER_SHELL", "auto") or "auto").strip().lower(),
+            governor_enabled=_env_bool("DELEGATION_GOVERNOR_ENABLED", True),
+            soft_deadline_fraction=_env_float("DELEGATION_SOFT_DEADLINE_FRACTION", 0.8),
+            wrapup_reserve_s=_env_int("DELEGATION_WRAPUP_RESERVE_S", 90),
         )

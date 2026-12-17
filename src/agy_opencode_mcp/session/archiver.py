@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from ..contract.models import TokenUsage, VerificationResult
+from ..contract.models import TokenUsage, TurnTelemetry, VerificationResult
 from ..stream.sanitize import sanitize_text
 
 
@@ -61,6 +61,25 @@ def _format_token_usage(tokens: Any, cost: Any = None) -> str:
     if cost_value is not None:
         parts.append(f"cost_usd=${cost_value:.6f}")
     return ", ".join(parts)
+
+
+def _format_turn_telemetry(telemetry: TurnTelemetry | None) -> str:
+    """Render one-line post-turn telemetry for the audit archive."""
+    if telemetry is None:
+        return ""
+    verification_elapsed = (
+        f"{telemetry.verification_elapsed_s:.1f}"
+        if telemetry.verification_elapsed_s is not None
+        else "n/a"
+    )
+    return (
+        f"**Telemetry:** peak_context_tokens={telemetry.peak_context_tokens}, "
+        f"session_turns={telemetry.session_turns}, "
+        f"recommend_fresh_session={'true' if telemetry.recommend_fresh_session else 'false'}, "
+        f"worker_elapsed_s={telemetry.worker_elapsed_s:.1f}, "
+        f"verification_elapsed_s={verification_elapsed}, "
+        f"wrapup={'true' if telemetry.wrapup else 'false'}"
+    )
 
 
 def _format_session_total_tokens(
@@ -195,6 +214,7 @@ async def archive_session_turn(
     messages: list[dict[str, Any]],
     session_meta: dict[str, Any] | None = None,
     extra_secrets: Iterable[str] = (),
+    telemetry: TurnTelemetry | None = None,
 ) -> str:
     """Append a turn audit record to `.agents/opencode/sessions/<session_id>.md`."""
     target = repo_root / archive_dir / "opencode" / "sessions" / f"{session_id}.md"
@@ -212,9 +232,11 @@ async def archive_session_turn(
     parts.append(
         f"**Verification:** `{verification.command}` | skipped=`{verification.skipped}` | exit=`{verification.exit_code}`"
     )
+    telemetry_line = _format_turn_telemetry(telemetry)
     parts.append(
         f"**Token usage:** input={token_usage.input}, output={token_usage.output}, "
         f"reasoning={token_usage.reasoning}, cost_usd=${token_usage.cost_usd:.6f}\n"
+        + (f"{telemetry_line}\n" if telemetry_line else "")
     )
     session_total = _format_session_total_tokens(session_meta, extra_secrets)
     if session_total:
@@ -246,12 +268,14 @@ async def archive_discovery_turn(
     messages: list[dict[str, Any]],
     session_meta: dict[str, Any] | None = None,
     extra_secrets: Iterable[str] = (),
+    telemetry: TurnTelemetry | None = None,
 ) -> str:
     """Write discovery findings and transcript to `.agents/discovery/<timestamp>_<session_id>.md`."""
     now = dt.datetime.now(dt.timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     target = repo_root / archive_dir / "discovery" / f"{stamp}_{session_id}.md"
 
+    telemetry_line = _format_turn_telemetry(telemetry)
     parts = [
         f"# Discovery Audit: `{sanitize_text(session_id, extra_secrets)}`\n",
         f"## Turn @ {sanitize_text(now.isoformat(), extra_secrets)} — Status: `{sanitize_text(status, extra_secrets)}`\n",
@@ -259,7 +283,8 @@ async def archive_discovery_turn(
         f"**Read-only hints:** `{read_only_hints}`",
         f"**Files changed:** `{files_changed}` | **Scope violations:** `{scope_violations}`",
         f"**Token usage:** input={token_usage.input}, output={token_usage.output}, "
-        f"reasoning={token_usage.reasoning}, cost_usd=${token_usage.cost_usd:.6f}\n",
+        f"reasoning={token_usage.reasoning}, cost_usd=${token_usage.cost_usd:.6f}\n"
+        + (f"{telemetry_line}\n" if telemetry_line else ""),
     ]
     session_total = _format_session_total_tokens(session_meta, extra_secrets)
     if session_total:

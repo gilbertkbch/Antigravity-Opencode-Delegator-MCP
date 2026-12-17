@@ -114,7 +114,8 @@ flowchart TB
   - Keeps OpenCode's ephemeral `Basic` auth password in memory only.
 - **Output Governance (`src/agy_opencode_mcp/stream/`, `session/`)**
   - Streams `/api/event` SSE through `TokenGuard`: suppresses verbose tool dumps mid-stream, emits rate-limited `notifications/progress` when `progressToken` is set, forwards OpenCode `permission.asked` / `form.created` interactions to Antigravity (via MCP Elicitation or `needs_input` + `opencode_reply_interaction` pause/resume while pausing `wall_clock_s`), redacts secrets, and enforces `max_output_chars` (default `10000`).
-  - Returns structured JSON (`{status, session_id, files_changed, scope_violations, verification_results, token_usage, summary, artifact_path}`) and archives full transcripts, tool calls, cost, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
+  - Returns structured JSON (`{status, session_id, files_changed, scope_violations, verification_results, token_usage, telemetry, summary, artifact_path}`) and archives full transcripts, tool calls, cost, telemetry, and verification output to `.agents/opencode/sessions/<session_id>.md` (and `.agents/discovery/<timestamp>_<session_id>.md`).
+  - Wraps worker prompts with static hygiene rules (harness-owned verification, read/edit batching, OS-aware shell syntax) and applies a time-gated soft-deadline wrap-up governor (`BudgetPolicy`) before `wall_clock_s` expires, returning `status: "partial"` (or `verification_failed` with `telemetry.wrapup: true`) instead of losing work to a hard timeout. `telemetry` reports `peak_context_tokens`, `session_turns`, `recommend_fresh_session`, `worker_elapsed_s`, `verification_elapsed_s`, and `wrapup`.
 
 </details>
 
@@ -223,6 +224,10 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `DELEGATION_MAX_OUTPUT_CHARS_CEILING` | `20000` | Maximum allowed per-request `max_output_chars`. |
 | `DELEGATION_WALL_CLOCK_S` | `1200` | Default turn abort timeout (seconds). |
 | `DELEGATION_WALL_CLOCK_S_CEILING` | `7200` | Maximum allowed per-request `wall_clock_s`. |
+| `DELEGATION_GOVERNOR_ENABLED` | `true` | Enable the time-gated soft-deadline wrap-up governor. |
+| `DELEGATION_SOFT_DEADLINE_FRACTION` | `0.8` | Fraction of `wall_clock_s` at which soft-deadline wrap-up triggers. |
+| `DELEGATION_WRAPUP_RESERVE_S` | `90` | Minimum seconds reserved before the hard deadline when earlier than `fraction * wall_clock_s` (reserve capped at 25%). |
+| `DELEGATION_WORKER_SHELL` | `auto` | Shell dialect guidance in worker prompts (`auto` detects PowerShell 5.1 on Windows vs POSIX, or force `powershell`/`posix`). |
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
 | `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
 

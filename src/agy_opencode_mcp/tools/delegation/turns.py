@@ -18,10 +18,31 @@ from ...stream.interactions import (
     parse_permission_interaction,
 )
 from ...stream.token_guard import ProgressCallback, TokenGuard
+from .prompts import build_wrapup_prompt
 
 DEFAULT_HEARTBEAT_INTERVAL_S = 30.0
 DEFAULT_FALLBACK_POLL_INTERVAL_S = 30.0
 DEFAULT_BROKEN_SSE_POLL_INTERVAL_S = 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetPolicy:
+    """Time-gated soft-deadline policy for wrapping up a turn before the hard limit."""
+
+    enabled: bool = True
+    soft_deadline_fraction: float = 0.8
+    wrapup_reserve_s: float = 90.0
+    min_wall_clock_s: float = 60.0
+    interrupt_settle_s: float = 10.0
+
+    def reserve_window_s(self, wall_clock_s: float) -> float:
+        """Seconds reserved before the hard deadline for the wrap-up synthesis."""
+        if not self.enabled or wall_clock_s < self.min_wall_clock_s:
+            return 0.0
+        fraction = min(1.0, max(0.05, self.soft_deadline_fraction))
+        trigger_at = min(fraction * wall_clock_s, wall_clock_s - self.wrapup_reserve_s)
+        reserve = wall_clock_s - trigger_at
+        return max(0.0, min(reserve, 0.25 * wall_clock_s))
 
 
 @dataclass(slots=True)
@@ -32,6 +53,9 @@ class StreamOutcome:
     since_ts: int
     pending_interaction: PendingInteraction | None = None
     remaining_wall_clock_s: float = 0.0
+    worker_elapsed_s: float = 0.0
+    wrapped_up: bool = False
+    wrapup_at_s: float | None = None
 
 
 def extract_error_text(payload: dict[str, Any]) -> str | None:
@@ -103,12 +127,14 @@ class TurnRunner:
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         fallback_poll_interval_s: float = DEFAULT_FALLBACK_POLL_INTERVAL_S,
         broken_sse_poll_interval_s: float = DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
+        budget_policy: BudgetPolicy | None = None,
     ) -> None:
         self.daemon = daemon
         self.client = client
         self.heartbeat_interval_s = heartbeat_interval_s
         self.fallback_poll_interval_s = fallback_poll_interval_s
         self.broken_sse_poll_interval_s = broken_sse_poll_interval_s
+        self.budget_policy = budget_policy
 
     async def run_streamed(
         self,
@@ -122,39 +148,56 @@ class TurnRunner:
         on_progress: ProgressCallback | None,
         on_interaction: InteractionCallback | None = None,
         initial_since_ts: int | None = None,
+        budget_wall_clock_s: float | None = None,
     ) -> StreamOutcome:
         """Connect SSE, send a prompt when provided, handle interactions, and wait with poll fallback."""
+        if budget_wall_clock_s is None:
+            budget_wall_clock_s = float(wall_clock_s)
+        budget_wall_clock_s = float(budget_wall_clock_s)
+        policy = self.budget_policy
+        reserve = policy.reserve_window_s(budget_wall_clock_s) if policy is not None else 0.0
+
         connected_evt = asyncio.Event()
         stream_done = asyncio.Event()
         sse_ended_evt = asyncio.Event()
 
-        async def _consume_sse() -> None:
+        async def _consume_sse(
+            connected: asyncio.Event,
+            done: asyncio.Event,
+            ended: asyncio.Event,
+        ) -> None:
             try:
                 async for event in self.client.stream_events(directory=repo_root):
                     if event.get("type") == "server.connected":
-                        connected_evt.set()
+                        connected.set()
                         continue
-                    connected_evt.set()
+                    connected.set()
                     await guard.feed_event(event, on_progress=on_progress)
                     if guard.is_idle:
-                        stream_done.set()
+                        done.set()
                         return
             except asyncio.CancelledError:
                 raise
             except Exception:
                 # Poll fallback below handles completion if SSE closes or is unsupported.
-                connected_evt.set()
+                connected.set()
             finally:
-                sse_ended_evt.set()
+                ended.set()
 
-        sse_task = asyncio.create_task(_consume_sse())
+        sse_task = asyncio.create_task(_consume_sse(connected_evt, stream_done, sse_ended_evt))
         prompt_task: asyncio.Task[dict[str, Any]] | None = None
+        wrapup_prompt = False
         try:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(connected_evt.wait(), timeout=1.0)
 
             turn_started_at = time.monotonic()
             since_ts = initial_since_ts if initial_since_ts is not None else int(time.time() * 1000)
+            poll_since_ts = (
+                guard.wrapup_since_ts
+                if guard.wrapped_up and guard.wrapup_since_ts is not None
+                else since_ts
+            )
 
             if prompt_text is not None:
                 effective_variant = None if model.variant == "default" else model.variant
@@ -184,12 +227,19 @@ class TurnRunner:
             last_heartbeat_at = turn_started_at
             last_poll_at = turn_started_at
             deadline = turn_started_at + float(wall_clock_s)
+            total_interaction_wait = 0.0
 
             while True:
                 if prompt_task is not None and prompt_task.done() and not prompt_checked:
                     prompt_checked = True
                     prompt_resp = prompt_task.result()
-                    since_ts = int((prompt_resp.get("time") or {}).get("created") or since_ts)
+                    created_ts = int((prompt_resp.get("time") or {}).get("created") or 0)
+                    if created_ts:
+                        if wrapup_prompt:
+                            poll_since_ts = created_ts
+                        else:
+                            since_ts = created_ts
+                            poll_since_ts = created_ts
 
                 unhandled, wait_elapsed = await self._drain_interactions(
                     session_id=session_id,
@@ -197,6 +247,7 @@ class TurnRunner:
                     guard=guard,
                     on_interaction=on_interaction,
                 )
+                total_interaction_wait += wait_elapsed
                 if wait_elapsed > 0:
                     deadline += wait_elapsed
                     last_heartbeat_at = time.monotonic()
@@ -206,6 +257,11 @@ class TurnRunner:
                         since_ts=since_ts,
                         pending_interaction=unhandled,
                         remaining_wall_clock_s=max(1.0, deadline - time.monotonic()),
+                        worker_elapsed_s=max(
+                            0.0, time.monotonic() - turn_started_at - total_interaction_wait
+                        ),
+                        wrapped_up=guard.wrapped_up,
+                        wrapup_at_s=guard.wrapup_at_s,
                     )
 
                 if stream_done.is_set() or guard.is_idle:
@@ -216,7 +272,77 @@ class TurnRunner:
                 if remaining <= 0:
                     with contextlib.suppress(Exception):
                         await self.client.abort_session(session_id, directory=repo_root)
-                    return StreamOutcome(timed_out=True, since_ts=since_ts)
+                    return StreamOutcome(
+                        timed_out=True,
+                        since_ts=since_ts,
+                        worker_elapsed_s=max(
+                            0.0, time.monotonic() - turn_started_at - total_interaction_wait
+                        ),
+                        wrapped_up=guard.wrapped_up,
+                        wrapup_at_s=guard.wrapup_at_s,
+                    )
+
+                if reserve > 0 and not guard.wrapped_up and remaining <= reserve:
+                    wrapup_at_s = budget_wall_clock_s - remaining
+                    with contextlib.suppress(Exception):
+                        await self.client.abort_session(session_id, directory=repo_root)
+
+                    settle_s = max(0.0, policy.interrupt_settle_s) if policy is not None else 0.0
+                    settle_deadline = time.monotonic() + settle_s
+                    while (
+                        not guard.is_idle
+                        and not sse_ended_evt.is_set()
+                        and time.monotonic() < settle_deadline
+                    ):
+                        await asyncio.sleep(min(0.02, max(0.0, settle_deadline - time.monotonic())))
+
+                    if prompt_task is not None and not prompt_task.done():
+                        prompt_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await prompt_task
+                    prompt_task = None
+
+                    sse_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await sse_task
+
+                    wrapup_since_ts_ms = int(time.time() * 1000)
+                    guard.begin_wrapup(wrapup_at_s=wrapup_at_s, since_ts_ms=wrapup_since_ts_ms)
+                    poll_since_ts = wrapup_since_ts_ms
+
+                    await guard.emit_notice(
+                        f"-> [wrap-up] soft deadline reached at {int(wrapup_at_s)}s",
+                        on_progress,
+                    )
+
+                    connected_evt = asyncio.Event()
+                    stream_done = asyncio.Event()
+                    sse_ended_evt = asyncio.Event()
+                    sse_task = asyncio.create_task(
+                        _consume_sse(connected_evt, stream_done, sse_ended_evt)
+                    )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(connected_evt.wait(), timeout=1.0)
+
+                    effective_variant = None if model.variant == "default" else model.variant
+                    remaining_for_prompt = max(0.0, deadline - time.monotonic())
+                    prompt_task = asyncio.create_task(
+                        self.client.send_prompt(
+                            session_id,
+                            build_wrapup_prompt(
+                                elapsed_s=int(wrapup_at_s),
+                                wall_clock_s=int(budget_wall_clock_s),
+                            ),
+                            provider=model.provider,
+                            model_id=model.id,
+                            variant=effective_variant,
+                            directory=repo_root,
+                            timeout=remaining_for_prompt,
+                        )
+                    )
+                    prompt_checked = False
+                    wrapup_prompt = True
+                    continue
 
                 if on_progress is not None:
                     last_activity = max(guard.last_event_at, last_heartbeat_at)
@@ -231,7 +357,7 @@ class TurnRunner:
                 )
                 if (now - last_poll_at) >= poll_interval:
                     last_poll_at = now
-                    if await self._poll_session_state(session_id, since_ts, repo_root, guard):
+                    if await self._poll_session_state(session_id, poll_since_ts, repo_root, guard):
                         break
                     if not guard.interaction_queue.empty():
                         continue
@@ -242,6 +368,8 @@ class TurnRunner:
                     last_activity = max(guard.last_event_at, last_heartbeat_at)
                     next_hb_in = max(0.01, self.heartbeat_interval_s - (time.monotonic() - last_activity))
                     wait_slice = min(wait_slice, next_hb_in)
+                if reserve > 0 and not guard.wrapped_up:
+                    wait_slice = min(wait_slice, max(0.01, remaining - reserve))
 
                 await self._wait_for_next_signal(
                     stream_done=stream_done,
@@ -257,12 +385,23 @@ class TurnRunner:
                     await asyncio.wait_for(asyncio.shield(prompt_task), timeout=0.1)
                 if prompt_task.done():
                     prompt_resp = prompt_task.result()
-                    since_ts = int((prompt_resp.get("time") or {}).get("created") or since_ts)
+                    created_ts = int((prompt_resp.get("time") or {}).get("created") or 0)
+                    if created_ts:
+                        if wrapup_prompt:
+                            poll_since_ts = created_ts
+                        else:
+                            since_ts = created_ts
+                            poll_since_ts = created_ts
 
             return StreamOutcome(
                 timed_out=False,
                 since_ts=since_ts,
                 remaining_wall_clock_s=max(0.0, deadline - time.monotonic()),
+                worker_elapsed_s=max(
+                    0.0, time.monotonic() - turn_started_at - total_interaction_wait
+                ),
+                wrapped_up=guard.wrapped_up,
+                wrapup_at_s=guard.wrapup_at_s,
             )
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):

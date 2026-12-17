@@ -32,7 +32,10 @@ SERVER_INSTRUCTIONS = (
     "OpenCode worker via `delegate_build` or `delegate_discover` rather than doing bulk work in the main context. "
     "Always specify a tight objective, the SMALLEST authorized `target_files` set (`modify`/`create`/`read_only`), "
     "behavioral `invariants`, and a real `verification.command`. Reuse `session_id` to continue hot sessions "
-    "(scope is re-authorized per turn and never sticky). Use `delegate_discover` for read-only exploration. "
+    "for related follow-ups (scope is re-authorized per turn and never sticky), but start a fresh session with a "
+    "compact handoff digest when `telemetry.recommend_fresh_session` is true, when switching to an unrelated task "
+    "or the next split slice, or when dispatching in parallel; the server never rotates `session_id` itself. "
+    "Use `delegate_discover` for read-only exploration. "
     "By default, omit `model` so the server uses `opencode/deepseek-v4.1-flash-free`; when `variant` is omitted "
     "or `default`, the server automatically prefers the model's `high` reasoning variant when it is advertised. "
     "If that model hits a "
@@ -41,7 +44,8 @@ SERVER_INSTRUCTIONS = (
     "If a tool returns `status: \"needs_input\"` with a `pending_interaction`, ask the user via `ask_question` "
     "(or chat) and call `opencode_reply_interaction` to submit the reply and resume the paused turn. "
     "On `scope_violation`, `verification_failed`, or `failed`, STOP automated retries and surface the JSON result "
-    "and `artifact_path` to the user."
+    "and `artifact_path` to the user. On `partial` (soft-deadline wrap-up), continue the report's unchecked items "
+    "in a fresh session instead of resending the same order."
 )
 
 
