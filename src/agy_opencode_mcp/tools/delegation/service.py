@@ -36,6 +36,7 @@ from ...daemon.manager import DaemonManager, DaemonStartupError
 from ...stream.interactions import InteractionCallback
 from ...stream.sanitize import sanitize_text
 from ...stream.token_guard import ProgressCallback, TokenGuard
+from ...state import read_delegator_enabled, write_delegator_enabled
 from ...util.git import snapshot_working_tree
 from ...util.locks import SessionLockManager
 from .prompts import build_discover_prompt, build_worker_prompt
@@ -325,28 +326,42 @@ class DelegationService:
 
     async def server_control(
         self,
-        action: Literal["status", "restart", "abort"],
+        action: Literal["status", "restart", "abort", "enable", "disable"],
         *,
         session_id: str | None = None,
         directory: str | None = None,
     ) -> ServerControlResult:
-        """Inspect daemon status, force a clean restart, or abort a running turn."""
+        """Inspect daemon status, force a clean restart, abort a turn, or toggle delegation tools."""
         target_dir = Path(directory).expanduser().resolve() if directory else None
         aborted: bool | None = None
         msg = ""
 
         if action == "status":
-            if self.config.auto_serve and self.daemon.info().state == "stopped":
+            delegator_enabled = read_delegator_enabled(self.config.state_file)
+            if delegator_enabled and self.config.auto_serve and self.daemon.info().state == "stopped":
                 await self.daemon.ensure_running(target_dir)
             msg = f"Daemon is {self.daemon.info().state}."
         elif action == "restart":
+            delegator_enabled = read_delegator_enabled(self.config.state_file)
             await self.daemon.restart(target_dir)
             msg = "Daemon restarted cleanly."
         elif action == "abort":
+            delegator_enabled = read_delegator_enabled(self.config.state_file)
             if not session_id:
                 raise ValidationError("session_id is required when action='abort'.")
             aborted = await self.client.abort_session(session_id, directory=target_dir)
             msg = f"Aborted session {session_id}."
+        elif action == "disable":
+            await self.daemon.stop()
+            write_delegator_enabled(self.config.state_file, False)
+            delegator_enabled = False
+            msg = "Opencode delegate has been successfully turned off."
+        elif action == "enable":
+            write_delegator_enabled(self.config.state_file, True)
+            delegator_enabled = True
+            msg = "Opencode delegate has been successfully turned on."
+        else:  # pragma: no cover - guarded by Literal validation
+            raise ValidationError(f"Unknown server control action: {action!r}.")
 
         info = self.daemon.info()
         return ServerControlResult(
@@ -362,6 +377,7 @@ class DelegationService:
             ),
             aborted=aborted,
             message=msg,
+            delegator_enabled=delegator_enabled,
         )
 
     async def reply_interaction(

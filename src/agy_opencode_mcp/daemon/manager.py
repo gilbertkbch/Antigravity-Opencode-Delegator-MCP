@@ -7,7 +7,6 @@ import contextlib
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -19,6 +18,15 @@ from typing import Callable
 import httpx
 
 from ..config import ServerConfig
+from ..state import (
+    cleanup_orphan_pid as _cleanup_orphan_pid_file,
+)
+from ..state import (
+    is_opencode_pid_alive,
+    remove_pid_file,
+    terminate_pid,
+    write_pid_file,
+)
 from .credentials import EphemeralCredentials
 
 _PORT_RE = re.compile(r"https?://[^:\s]+:(\d+)")
@@ -81,45 +89,12 @@ def resolve_opencode_binary(configured: str | None = None) -> str:
 
 def _is_opencode_pid_alive(pid: int) -> bool:
     """Check whether `pid` is an active `opencode` process before terminating it."""
-    if pid <= 0:
-        return False
-    try:
-        if os.name == "nt":
-            res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return res.returncode == 0 and "opencode" in res.stdout.lower()
-        res = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "comm="],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        return res.returncode == 0 and "opencode" in res.stdout.lower()
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return is_opencode_pid_alive(pid)
 
 
 def _terminate_pid(pid: int) -> None:
     """Best-effort termination of an orphaned `opencode` process."""
-    if not _is_opencode_pid_alive(pid):
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    terminate_pid(pid)
 
 
 class DaemonManager:
@@ -388,29 +363,13 @@ class DaemonManager:
         self._state = DaemonState.STOPPED
 
     def _cleanup_orphan_pid(self) -> None:
-        pid_path = self.config.pid_file
-        if not pid_path.is_file():
-            return
-        try:
-            raw = pid_path.read_text(encoding="utf-8").strip()
-            pid = int(raw)
-        except (OSError, ValueError):
-            self._remove_pid_file()
-            return
-        _terminate_pid(pid)
-        self._remove_pid_file()
+        _cleanup_orphan_pid_file(self.config.pid_file, terminate_fn=_terminate_pid)
 
     def _write_pid_file(self, pid: int) -> None:
-        try:
-            self.config.pid_file.parent.mkdir(parents=True, exist_ok=True)
-            self.config.pid_file.write_text(str(pid), encoding="utf-8")
-        except OSError:
-            pass
+        write_pid_file(self.config.pid_file, pid)
 
     def _remove_pid_file(self) -> None:
-        with contextlib.suppress(OSError):
-            if self.config.pid_file.is_file():
-                self.config.pid_file.unlink()
+        remove_pid_file(self.config.pid_file)
 
     @staticmethod
     async def _drain_stream(stream: object, *, echo: bool = False) -> None:

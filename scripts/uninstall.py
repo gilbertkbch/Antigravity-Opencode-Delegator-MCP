@@ -161,6 +161,30 @@ def uninstall_plugin(destination: Path, *, dry_run: bool = False) -> str:
     return _remove_managed_dir(destination, "companion plugin", dry_run=dry_run)
 
 
+def uninstall_skill(destination: Path, *, dry_run: bool = False) -> str:
+    """Remove the standalone opencode-delegation skill directory if it is installed."""
+    return _remove_managed_dir(destination, "standalone skill", dry_run=dry_run)
+
+
+def uninstall_state_file(state_file: Path, *, dry_run: bool = False) -> str:
+    """Remove the persisted delegator toggle state file if it is present."""
+    if state_file.is_dir() and not state_file.is_symlink():
+        raise UninstallError(f"Delegator state file path is a directory: {state_file}")
+    if not state_file.exists() and not state_file.is_symlink():
+        return f"Delegator state file is already absent: {state_file}"
+    if dry_run:
+        return f"Would remove delegator state file: {state_file}"
+    try:
+        state_file.unlink()
+    except FileNotFoundError:
+        return f"Delegator state file is already absent: {state_file}"
+    except OSError as exc:
+        raise UninstallError(
+            f"Could not remove delegator state file {state_file}: {exc}"
+        ) from exc
+    return f"Removed delegator state file: {state_file}"
+
+
 def uninstall_mcp_cache(cache_dir: Path, *, dry_run: bool = False) -> str:
     """Remove Antigravity's cached MCP schema directory if present."""
     return _remove_managed_dir(cache_dir, "MCP schema cache", dry_run=dry_run)
@@ -260,6 +284,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-prerequisites", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--config-path", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--plugin-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--skill-dir", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--state-file", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--mcp-cache-dir", type=Path, help=argparse.SUPPRESS)
     return parser
 
@@ -278,6 +304,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.plugin_dir
         or Path.home() / ".gemini" / "config" / "plugins" / PLUGIN_NAME
     ).expanduser()
+    skill_dir = (
+        args.skill_dir
+        or Path.home() / ".gemini" / "config" / "skills" / PLUGIN_NAME
+    ).expanduser()
+    state_file = (
+        args.state_file
+        or Path.home() / ".gemini" / "config" / "agy-opencode-state.json"
+    ).expanduser()
     mcp_cache_dir = (
         args.mcp_cache_dir
         or Path.home() / ".gemini" / "antigravity" / "mcp" / SERVER_NAME
@@ -286,6 +320,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         print(uninstall_mcp_config(config_path, dry_run=args.dry_run))
         print(uninstall_plugin(plugin_dir, dry_run=args.dry_run))
+        print(uninstall_skill(skill_dir, dry_run=args.dry_run))
+        print(uninstall_state_file(state_file, dry_run=args.dry_run))
         print(uninstall_mcp_cache(mcp_cache_dir, dry_run=args.dry_run))
         for target in args.target_repo:
             print(clean_target_gitignore(target, dry_run=args.dry_run))
@@ -302,9 +338,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(f"MCP configuration: {config_path}")
     print(f"Companion plugin: {plugin_dir}")
+    print(f"Standalone skill: {skill_dir}")
+    print(f"Delegator state file: {state_file}")
     print(f"MCP schema cache: {mcp_cache_dir}")
     if not args.dry_run:
-        print("Restart Antigravity to apply removal of the MCP server and companion plugin.")
+        print(
+            "Restart Antigravity to apply removal of the MCP server, "
+            "companion plugin, and standalone skill."
+        )
     return 0
 
 

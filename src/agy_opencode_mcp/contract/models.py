@@ -198,3 +198,4 @@ class ServerControlResult(BaseModel):
     daemon: DaemonStatus
     aborted: bool | None = None
     message: str = ""
+    delegator_enabled: bool = True

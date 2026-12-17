@@ -1,7 +1,7 @@
 <div align="center">
 
 <h1>AGY-OpenCode Delegation MCP</h1>
-<h2>AGY command: /opencode-delegate</h2>
+<h2>AGY commands: /opencode-delegate &bull; /opencode-delegator-off</h2>
 
 <h3><em>Cut Antigravity Tokens Usage by Delegating to Opencode Executor</em></h3>
 <h3><em>Added Executor Scope &amp; Token Governance</em></h3>
@@ -121,6 +121,24 @@ flowchart TB
 
 ---
 
+## Delegation Toggle & Slash Commands
+
+- **`/opencode-delegation`** — the standalone skill at [`skills/opencode-delegation/SKILL.md`](skills/opencode-delegation/SKILL.md). Its Step 0 auto-enable is conditional: it only calls `opencode_server_control(action="enable")` (plus `agy plugin enable opencode-delegation` if the companion plugin is disabled) when the `delegate_build` / `delegate_discover` tools are missing/disabled or when the user explicitly asks to turn delegation on. When toggled on, it replies with the exact wording: `Opencode delegate has been successfully turned on.` It does not re-enable when the delegation tools are already enabled and available.
+- **`/opencode-delegator-off`** — the companion plugin skill at [`plugins/opencode-delegation/skills/opencode-delegator-off/SKILL.md`](plugins/opencode-delegation/skills/opencode-delegator-off/SKILL.md). It calls `opencode_server_control(action="disable")`, disables the plugin with `agy plugin disable opencode-delegation` (or `agy-opencode disable`), and replies with `Opencode delegate has been successfully turned off.`
+
+Equivalent CLI controls are available through both `agy-opencode` and `agy-opencode-mcp`:
+
+```powershell
+agy-opencode status [--json]    # show enabled state, state file, PID file, and PID liveness
+agy-opencode enable             # persist enabled=true and run `agy plugin enable opencode-delegation`
+agy-opencode disable            # persist enabled=false, clean up daemon PID, disable the plugin
+agy-opencode-mcp status|enable|disable
+```
+
+The toggle is persisted in `~/.gemini/config/agy-opencode-state.json` (override with `DELEGATION_STATE_FILE`).
+
+---
+
 ## Prerequisites & Setup
 
 ### 1. Install and Authenticate OpenCode CLI
@@ -149,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 chmod +x setup.sh && ./setup.sh
 ```
 
-The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/config/mcp_config.json`, and installs the [companion plugin/skill](plugins/opencode-delegation/skills/opencode-delegation/SKILL.md) to `~/.gemini/config/plugins/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries.
+The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/config/mcp_config.json`, installs the companion plugin to `~/.gemini/config/plugins/opencode-delegation/` (`plugin.json`, `rules/AGENTS.md`, and the `opencode-delegator-off` skill), and installs the standalone [`opencode-delegation` skill](skills/opencode-delegation/SKILL.md) to `~/.gemini/config/skills/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries, and `--dry-run` reports planned changes without writing files. Hidden path overrides (`--config-path`, `--plugin-dir`, `--skill-dir`) are available for isolated installs and tests.
 
 Options:
 - `--dry-run`: preview planned changes without writing files.
@@ -157,13 +175,13 @@ Options:
 - `--install-prerequisites`: install missing Git/Python via `winget` (Windows) or Homebrew (macOS).
 - `--recreate-venv`: replace an existing `.venv`.
 - `--timeout-seconds <seconds|-1>`: set Antigravity's MCP tool-call `timeoutSeconds` in `mcp_config.json` (default: `3600`; pass `-1` for no timeout).
-- `--force`: overwrite conflicting MCP config or plugin files (creates a backup).
+- `--force`: overwrite conflicting MCP config, companion plugin, or standalone skill files (creates a backup).
 
 Example: `./setup.sh --dev --target-repo /path/to/target-repo`
 
 > **Target repository `.gitignore`:** If you didn't pass `--target-repo` (or add a new target repo later), add `.opencode-serve.pid`, `.agents/opencode/`, and `.agents/discovery/` to that repo's `.gitignore` so session archives and daemon lockfiles aren't tracked.
 
-**Restart Antigravity after setup to load the MCP server and plugin.**
+**Restart Antigravity after setup to load the MCP server, companion plugin, and standalone skill.**
 
 ---
 
@@ -181,7 +199,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 chmod +x uninstall.sh && ./uninstall.sh
 ```
 
-By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json` (reverting its `timeoutSeconds` setting as well), deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, and deletes Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved.
+By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json` (reverting its `timeoutSeconds` setting as well), deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, deletes the standalone skill at `~/.gemini/config/skills/opencode-delegation/`, deletes the persisted delegator state file at `~/.gemini/config/agy-opencode-state.json`, and deletes Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved. Hidden overrides (`--config-path`, `--plugin-dir`, `--skill-dir`, `--state-file`, `--mcp-cache-dir`) are available for isolated uninstalls and tests.
 
 Options:
 - `--dry-run`: preview removals without writing files (no backups, deletions, or directory creation).
@@ -191,7 +209,7 @@ Options:
 
 Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 
-**Restart Antigravity after uninstalling to apply removal of the MCP server and plugin.**
+**Restart Antigravity after uninstalling to apply removal of the MCP server, companion plugin, and standalone skill.**
 
 ---
 
@@ -202,7 +220,7 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `delegate_build` | Execute a scoped mutating work order (`objective`, `target_files`, `verification`, optional `session_id`). |
 | `delegate_discover` | Run isolated, read-only codebase exploration (enforces zero working-tree mutations). |
 | `opencode_list_models` | List available OpenCode models and providers. |
-| `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`. |
+| `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`, or toggle delegation tools with `enable` / `disable` (persisting the state file). |
 | `opencode_reply_interaction` | Submit a user's reply (or cancellation) to a pending OpenCode `permission` or `form` interaction surfaced via `status: "needs_input"` and resume the paused turn. |
 
 > **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory. Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) defaults to `high` reasoning if advertised.
@@ -220,6 +238,7 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `OPENCODE_AUTO_SERVE` | `true` | Auto-spawn daemon (up to 3 attempts with backoff). When `false`, reuse an existing daemon for the same directory or fail fast; start manually via `opencode_server_control` `restart`. |
 | `OPENCODE_DEFAULT_PROVIDER` | `opencode` | Default provider ID when `model` is omitted. |
 | `OPENCODE_DEFAULT_MODEL` | `deepseek-v4.1-flash-free` | Default model ID (`opencode/deepseek-v4.1-flash-free`). On rate limit or model error, the agent calls `opencode_list_models` and asks before switching to a paid or alternative model. |
+| `DELEGATION_STATE_FILE` | `~/.gemini/config/agy-opencode-state.json` | Path to the persisted delegator toggle state file (`{"enabled": true\|false}`). Aliases `DELEGATION_DELEGATOR_STATE_FILE` and `OPENCODE_DELEGATOR_STATE_FILE` are also accepted; `DELEGATION_STATE_FILE` takes precedence. |
 | `DELEGATION_MAX_OUTPUT_CHARS` | `10000` | Default Token Guard character cap for `summary`. |
 | `DELEGATION_MAX_OUTPUT_CHARS_CEILING` | `20000` | Maximum allowed per-request `max_output_chars`. |
 | `DELEGATION_WALL_CLOCK_S` | `1200` | Default turn abort timeout (seconds). |

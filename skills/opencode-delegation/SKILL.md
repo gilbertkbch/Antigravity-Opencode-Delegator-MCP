@@ -7,11 +7,21 @@ description: Use for multi-line code changes, feature implementation, refactors,
 
 Use the `agy-opencode-delegation-mcp` tools (`delegate_build` and `delegate_discover`) for multi-line implementation, tests, mechanical refactors, and isolated codebase discovery instead of filling the main context window with exploratory reads and verbose build logs.
 
+## Step 0: Conditional Auto-Enable
+
+Only when the `delegate_build` / `delegate_discover` tools are missing or disabled, or when the user explicitly asks to turn delegation on:
+
+1. Call `opencode_server_control` with `action="enable"` to turn the delegation tools on (and persist the enabled state). If the companion plugin is disabled, also run `agy plugin enable opencode-delegation` (or `agy-opencode enable`) if needed.
+2. Confirm to the user with the exact wording: "Opencode delegate has been successfully turned on."
+
+Do not call `opencode_server_control` with `action="enable"` when the delegation tools are already enabled and available, unless the user explicitly asked to turn them on.
+
 ## When to Delegate vs. Edit Directly
 
 - **Delegate (`delegate_build`)**: multi-line edits, test-fix loops, mechanical refactors across files, creating script(s) or documentation(s) or tasks requiring iterative test runs.
 - **Delegate (`delegate_discover`)**: read-only architectural exploration, tracing call sites across modules, or auditing code before writing a build work order.
 - **Edit directly**: single-file surgical fixes or explicit user requests to edit inline.
+- To turn delegation back off, use the `opencode-delegator-off` skill (`/opencode-delegator-off`).
 
 ## Writing Effective Work Orders
 
