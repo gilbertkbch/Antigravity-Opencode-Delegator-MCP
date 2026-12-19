@@ -28,6 +28,7 @@ from agy_opencode_mcp.state import (
 def _isolate_delegation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep every test isolated from the user's real global state file."""
     monkeypatch.setenv("DELEGATION_STATE_FILE", str(tmp_path / "state" / "agy-opencode-state.json"))
+    monkeypatch.setenv("DELEGATION_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.delenv("DELEGATION_DELEGATOR_STATE_FILE", raising=False)
     monkeypatch.delenv("OPENCODE_DELEGATOR_STATE_FILE", raising=False)
     monkeypatch.delenv("DELEGATION_PID_DIR", raising=False)
@@ -218,10 +219,14 @@ async def test_enable_disable_tools_persist_state_stop_daemon_and_notify(tmp_pat
     async with server._lowlevel_server.lifespan(server._lowlevel_server) as app:  # type: ignore[attr-defined]
         stop_calls: list[bool] = []
 
-        async def fake_stop() -> None:
+        async def fake_stop_all() -> None:
             stop_calls.append(True)
 
-        app.daemon.stop = fake_stop  # type: ignore[method-assign]
+        async def fake_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
+            return DaemonInfo("ready", 1, 5555, "127.0.0.1", str(tmp_path), 0.1, 0, "2.5.0")
+
+        app.daemon.stop_all = fake_stop_all  # type: ignore[method-assign]
+        app.daemon.ensure_running = fake_ensure  # type: ignore[method-assign]
 
         enable_res = await server.call_tool("opencode_server_control", {"action": "enable"}, ctx)
         assert enable_res.is_error is False  # type: ignore[union-attr]
@@ -246,23 +251,43 @@ async def test_enable_disable_tools_persist_state_stop_daemon_and_notify(tmp_pat
                 ann.open_world_hint,
             ) == expected["annotations"]
 
+        # Default scope is session: hides tools and stops this process's pool without writing the state file.
         disable_res = await server.call_tool("opencode_server_control", {"action": "disable"}, ctx)
         assert disable_res.is_error is False  # type: ignore[union-attr]
         disable_payload = disable_res.structured_content  # type: ignore[union-attr]
         assert disable_payload["message"] == "Opencode delegate has been successfully turned off."
         assert disable_payload["delegator_enabled"] is False
-        assert read_delegator_enabled(cfg.state_file) is False
+        assert read_delegator_enabled(cfg.state_file) is True
         assert await _tool_names(server) == ["opencode_server_control"]
         assert fake_session.notifications == 2
         assert len(stop_calls) == 1
+
+        # Status must report the effective session state and must not re-enable tools.
+        status_res = await server.call_tool("opencode_server_control", {"action": "status"}, ctx)
+        assert status_res.is_error is False  # type: ignore[union-attr]
+        assert status_res.structured_content["delegator_enabled"] is False  # type: ignore[union-attr]
+        assert await _tool_names(server) == ["opencode_server_control"]
+        assert fake_session.notifications == 2
+
+        # Global disable persists the toggle for sibling MCP processes.
+        enable_again = await server.call_tool("opencode_server_control", {"action": "enable"}, ctx)
+        assert enable_again.structured_content["delegator_enabled"] is True  # type: ignore[union-attr]
+        assert set(await _tool_names(server)) == DELEGATION_TOOLS | {"opencode_server_control"}
+        global_disable = await server.call_tool(
+            "opencode_server_control", {"action": "disable", "scope": "global"}, ctx
+        )
+        assert global_disable.is_error is False  # type: ignore[union-attr]
+        assert global_disable.structured_content["delegator_enabled"] is False  # type: ignore[union-attr]
+        assert read_delegator_enabled(cfg.state_file) is False
+        assert await _tool_names(server) == ["opencode_server_control"]
+        assert len(stop_calls) == 2
 
         # Disabling again ignores already-absent tools and remains successful.
         disable_again = await server.call_tool("opencode_server_control", {"action": "disable"}, ctx)
         assert disable_again.is_error is False  # type: ignore[union-attr]
         assert disable_again.structured_content["delegator_enabled"] is False  # type: ignore[union-attr]
         assert await _tool_names(server) == ["opencode_server_control"]
-        assert fake_session.notifications == 3
-        assert len(stop_calls) == 2
+        assert len(stop_calls) == 3
 
 
 @pytest.mark.asyncio
@@ -274,13 +299,13 @@ async def test_lifespan_watcher_syncs_external_state_and_cancels_cleanly(tmp_pat
     async with server._lowlevel_server.lifespan(server._lowlevel_server) as app:  # type: ignore[attr-defined]
         stop_calls: list[bool] = []
 
-        async def fake_stop() -> None:
+        async def fake_stop_all() -> None:
             stop_calls.append(True)
 
         async def fake_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
             return DaemonInfo("ready", 1, 5555, "127.0.0.1", str(tmp_path), 0.1, 0, "2.5.0")
 
-        app.daemon.stop = fake_stop  # type: ignore[method-assign]
+        app.daemon.stop_all = fake_stop_all  # type: ignore[method-assign]
         app.daemon.ensure_running = fake_ensure  # type: ignore[method-assign]
 
         # Calling status with a context registers the active session for notifications.
@@ -339,3 +364,137 @@ async def test_stdio_runner_advertises_tools_list_changed(tmp_path: Path, monkey
     options = captured["options"]
     assert options.capabilities.tools is not None
     assert options.capabilities.tools.list_changed is True
+
+
+@pytest.mark.asyncio
+async def test_status_after_session_disable_does_not_auto_spawn(tmp_path: Path) -> None:
+    cfg = ServerConfig.from_env(tmp_path)
+    server = create_server(cfg)
+    async with server._lowlevel_server.lifespan(server._lowlevel_server) as app:  # type: ignore[attr-defined]
+        ensure_calls: list[Any] = []
+
+        async def fake_ensure(*args: Any, **kwargs: Any) -> DaemonInfo:
+            ensure_calls.append((args, kwargs))
+            raise AssertionError("status must not auto-spawn after a session-scoped disable")
+
+        async def fake_stop_all() -> None:
+            return None
+
+        async def fake_wait(
+            timeout_s: float | None = None, *, poll_interval_s: float = 0.05
+        ) -> bool:
+            return True
+
+        app.daemon.ensure_running = fake_ensure  # type: ignore[method-assign]
+        app.daemon.stop_all = fake_stop_all  # type: ignore[method-assign]
+        app.daemon.wait_until_idle = fake_wait  # type: ignore[method-assign]
+
+        disable_res = await server.call_tool("opencode_server_control", {"action": "disable"})
+        assert disable_res.is_error is False  # type: ignore[union-attr]
+        assert disable_res.structured_content["delegator_enabled"] is False  # type: ignore[union-attr]
+
+        status_res = await server.call_tool("opencode_server_control", {"action": "status"})
+        assert status_res.is_error is False  # type: ignore[union-attr]
+        payload = status_res.structured_content  # type: ignore[union-attr]
+        assert payload["delegator_enabled"] is False
+        assert payload["daemon"]["state"] == "stopped"
+        assert ensure_calls == []
+        # Session-scoped disable must not persist, so the shared state file still says enabled.
+        assert read_delegator_enabled(cfg.state_file) is True
+
+
+@pytest.mark.asyncio
+async def test_abort_and_status_stay_responsive_while_disable_drain_is_pending(
+    tmp_path: Path,
+) -> None:
+    cfg = ServerConfig.from_env(tmp_path)
+    server = create_server(cfg)
+    async with server._lowlevel_server.lifespan(server._lowlevel_server) as app:  # type: ignore[attr-defined]
+        drain_started = asyncio.Event()
+        release_drain = asyncio.Event()
+        stop_calls: list[bool] = []
+
+        async def slow_wait(
+            timeout_s: float | None = None, *, poll_interval_s: float = 0.05
+        ) -> bool:
+            drain_started.set()
+            await release_drain.wait()
+            return True
+
+        async def fake_stop_all() -> None:
+            stop_calls.append(True)
+
+        abort_calls: list[tuple[str, Any]] = []
+
+        async def fake_abort(session_id: str, *, directory: Any = None) -> bool:
+            abort_calls.append((session_id, directory))
+            return True
+
+        app.daemon.wait_until_idle = slow_wait  # type: ignore[method-assign]
+        app.daemon.stop_all = fake_stop_all  # type: ignore[method-assign]
+        app.service.client.abort_session = fake_abort  # type: ignore[method-assign]
+
+        disable_task = asyncio.create_task(
+            server.call_tool("opencode_server_control", {"action": "disable"})
+        )
+        await drain_started.wait()
+        assert not disable_task.done()
+
+        status_res = await asyncio.wait_for(
+            server.call_tool("opencode_server_control", {"action": "status"}),
+            timeout=1.0,
+        )
+        assert status_res.is_error is False  # type: ignore[union-attr]
+        assert status_res.structured_content["delegator_enabled"] is False  # type: ignore[union-attr]
+
+        abort_res = await asyncio.wait_for(
+            server.call_tool(
+                "opencode_server_control",
+                {"action": "abort", "session_id": "ses_abc12345"},
+            ),
+            timeout=1.0,
+        )
+        assert abort_res.is_error is False  # type: ignore[union-attr]
+        assert abort_res.structured_content["aborted"] is True  # type: ignore[union-attr]
+        assert abort_calls == [("ses_abc12345", None)]
+        assert not disable_task.done()
+        assert stop_calls == []
+
+        release_drain.set()
+        disable_res = await asyncio.wait_for(disable_task, timeout=1.0)
+        assert disable_res.is_error is False  # type: ignore[union-attr]
+        assert disable_res.structured_content["delegator_enabled"] is False  # type: ignore[union-attr]
+        assert stop_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_runs_periodic_idle_eviction_when_ttl_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DELEGATION_DAEMON_IDLE_TTL_S", "1")
+    cfg = ServerConfig.from_env(tmp_path)
+    server = create_server(cfg)
+    async with server._lowlevel_server.lifespan(server._lowlevel_server) as app:  # type: ignore[attr-defined]
+        assert server._idle_evict_task is not None
+        evicted: list[bool] = []
+
+        async def fake_evict(
+            *, force: bool = False, max_evictions: int | None = None
+        ) -> int:
+            evicted.append(True)
+            return 0
+
+        app.daemon.evict_idle = fake_evict  # type: ignore[method-assign]
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and not evicted:
+            await asyncio.sleep(0.05)
+        assert evicted
+    assert server._idle_evict_task is None
+
+    off_dir = tmp_path / "off"
+    off_dir.mkdir()
+    monkeypatch.setenv("DELEGATION_DAEMON_IDLE_TTL_S", "0")
+    cfg_off = ServerConfig.from_env(off_dir)
+    server_off = create_server(cfg_off)
+    async with server_off._lowlevel_server.lifespan(server_off._lowlevel_server):  # type: ignore[attr-defined]
+        assert server_off._idle_evict_task is None

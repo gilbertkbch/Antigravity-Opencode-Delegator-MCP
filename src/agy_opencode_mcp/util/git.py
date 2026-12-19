@@ -53,6 +53,63 @@ async def resolve_git_root(directory: Path) -> Path:
     return await asyncio.to_thread(resolve_git_root_sync, directory)
 
 
+def resolve_git_common_dir_sync(directory: Path) -> Path:
+    """Resolve the absolute shared `git-common-dir` for `directory` (main repo and worktrees)."""
+    target = directory.resolve()
+    if not target.is_dir():
+        raise GitError(f"Directory does not exist: {target}")
+    res = _run_git(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"], check=False)
+    if res.returncode == 0:
+        raw = res.stdout.decode("utf-8", errors="replace").strip()
+        if raw:
+            return Path(raw).resolve()
+    # Fallback for older git versions without --path-format=absolute.
+    res = _run_git(target, ["rev-parse", "--git-common-dir"], check=False)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise GitError(f"Not inside a git repository: {target} ({err})")
+    raw = res.stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise GitError(f"Not inside a git repository: {target}")
+    common = Path(raw)
+    if not common.is_absolute():
+        common = target / common
+    return common.resolve()
+
+
+async def resolve_git_common_dir(directory: Path) -> Path:
+    """Async wrapper for `resolve_git_common_dir_sync`."""
+    return await asyncio.to_thread(resolve_git_common_dir_sync, directory)
+
+
+def resolve_canonical_repo_root_sync(directory: Path) -> Path:
+    """Return the canonical main repository root for a repo, linked worktree, or plain directory.
+
+    Linked worktrees share the main repository's `git-common-dir`, so they map to the
+    same canonical root (and therefore the same pooled `opencode serve` process).
+    Non-git directories fall back to their own resolved path.
+    """
+    target = directory.resolve()
+    if not target.is_dir():
+        raise GitError(f"Directory does not exist: {target}")
+    try:
+        common = resolve_git_common_dir_sync(target)
+    except GitError:
+        return target
+    if common.name == ".git":
+        return common.parent.resolve()
+    # Bare repositories or unusual layouts: prefer the checked-out top-level when available.
+    try:
+        return resolve_git_root_sync(target)
+    except GitError:
+        return common
+
+
+async def resolve_canonical_repo_root(directory: Path) -> Path:
+    """Async wrapper for `resolve_canonical_repo_root_sync`."""
+    return await asyncio.to_thread(resolve_canonical_repo_root_sync, directory)
+
+
 def is_git_ignored_sync(repo_root: Path, rel_path: str) -> bool:
     """Return True if `rel_path` matches `.gitignore` rules."""
     res = _run_git(repo_root, ["check-ignore", "-q", "--", rel_path], check=False)

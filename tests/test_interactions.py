@@ -341,6 +341,9 @@ async def test_needs_input_fallback_and_reply_interaction_preserves_scope_guard(
     assert res_pause.pending_interaction is not None
     assert res_pause.pending_interaction.kind == "form"
     assert res_pause.pending_interaction.request_id == "frm_confirm"
+    # Paused turns hold a daemon reference so idle eviction cannot kill the daemon.
+    assert svc.daemon.manager.paused_turns == 1
+    assert svc.daemon.manager.active_turns == 0
 
     # Resume via reply_interaction -> completes and passes Scope Guard + verification
     async def sse_resume(directory: Path | None = None):  # type: ignore[no-untyped-def]
@@ -359,6 +362,8 @@ async def test_needs_input_fallback_and_reply_interaction_preserves_scope_guard(
     assert res_done["status"] == "completed"
     assert res_done["files_changed"] == ["app.py"]
     assert res_done["verification_results"]["exit_code"] == 0
+    assert svc.daemon.manager.paused_turns == 0
+    assert svc.daemon.manager.active_turns == 0
     assert state["replies"][-1] == (
         "form",
         "/api/session/ses_12345678/form/frm_confirm/reply",
@@ -403,4 +408,138 @@ async def test_needs_input_fallback_and_reply_interaction_preserves_scope_guard(
     assert res_drift["status"] == "scope_violation"
     assert "test_app.py" in res_drift["scope_violations"]
     assert res_drift["verification_results"]["skipped"] is True
+    assert svc.daemon.manager.paused_turns == 0
+    assert svc.daemon.manager.active_turns == 0
+    await svc.client.close()
+
+
+@pytest.mark.asyncio
+async def test_repause_keeps_single_paused_ref_count(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    svc, state = _make_interactive_service(tmp_path)
+
+    async def sse_first(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {
+            "type": "form.created",
+            "data": {"form": {"id": "frm_1", "sessionID": "ses_12345678", "title": "One", "fields": []}},
+        }
+        await asyncio.sleep(5.0)
+
+    svc.client.stream_events = sse_first  # type: ignore[method-assign]
+    res1, err1 = await svc.delegate_build(
+        objective="Pause once, then pause again on resume.",
+        target_files=TargetFiles(modify=["app.py"]),
+        verification=VerificationSpec(command="python test_app.py"),
+        directory=str(tmp_path),
+        on_interaction=None,
+    )
+    assert not err1
+    assert res1.status == "needs_input"
+    assert svc.daemon.manager.paused_turns == 1
+
+    async def sse_second(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {
+            "type": "form.created",
+            "data": {"form": {"id": "frm_2", "sessionID": "ses_12345678", "title": "Two", "fields": []}},
+        }
+        await asyncio.sleep(5.0)
+
+    svc.client.stream_events = sse_second  # type: ignore[method-assign]
+    res2, err2 = await svc.reply_interaction(
+        session_id="ses_12345678",
+        interaction_kind="form",
+        request_id="frm_1",
+        answer={},
+        directory=str(tmp_path),
+    )
+    assert not err2
+    assert res2["status"] == "needs_input"
+    assert res2["pending_interaction"]["request_id"] == "frm_2"
+    assert svc.daemon.manager.paused_turns == 1
+    assert svc.daemon.manager.active_turns == 0
+
+    async def sse_done(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {"type": "session.idle", "data": {"sessionID": "ses_12345678"}}
+
+    svc.client.stream_events = sse_done  # type: ignore[method-assign]
+    state["mutate_on_reply"] = "good"
+    res3, err3 = await svc.reply_interaction(
+        session_id="ses_12345678",
+        interaction_kind="form",
+        request_id="frm_2",
+        answer={},
+        directory=str(tmp_path),
+    )
+    assert not err3
+    assert res3["status"] == "completed"
+    assert svc.daemon.manager.paused_turns == 0
+    assert svc.daemon.manager.active_turns == 0
+    await svc.client.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_paused_turn_holds_active_ref_through_stream_and_finalize(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    svc, state = _make_interactive_service(tmp_path)
+
+    async def sse_pause(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {
+            "type": "form.created",
+            "data": {"form": {"id": "frm_ref", "sessionID": "ses_12345678", "title": "Ref", "fields": []}},
+        }
+        await asyncio.sleep(5.0)
+
+    svc.client.stream_events = sse_pause  # type: ignore[method-assign]
+    res_pause, err_pause = await svc.delegate_build(
+        objective="Pause then resume while holding an active daemon reference.",
+        target_files=TargetFiles(modify=["app.py"]),
+        verification=VerificationSpec(command="python test_app.py"),
+        directory=str(tmp_path),
+        on_interaction=None,
+    )
+    assert not err_pause
+    assert res_pause.status == "needs_input"
+    manager = svc.daemon.manager
+    assert manager.paused_turns == 1
+    assert manager.active_turns == 0
+
+    observed: list[tuple[str, int, int]] = []
+    orig_stream = svc._turn_runner.run_streamed
+
+    async def tracked_stream(*args: Any, **kwargs: Any) -> Any:
+        observed.append(("stream", manager.active_turns, manager.paused_turns))
+        return await orig_stream(*args, **kwargs)
+
+    svc._turn_runner.run_streamed = tracked_stream  # type: ignore[method-assign]
+    orig_finalize = svc._finalize_order_turn
+
+    async def tracked_finalize(order: Any, turn: Any) -> Any:
+        observed.append(("finalize", manager.active_turns, manager.paused_turns))
+        return await orig_finalize(order, turn)
+
+    svc._finalize_order_turn = tracked_finalize  # type: ignore[method-assign]
+
+    async def sse_resume(directory: Path | None = None):  # type: ignore[no-untyped-def]
+        yield {"type": "server.connected", "data": {}}
+        yield {"type": "session.idle", "data": {"sessionID": "ses_12345678"}}
+
+    svc.client.stream_events = sse_resume  # type: ignore[method-assign]
+    state["mutate_on_reply"] = "good"
+    res_done, err_done = await svc.reply_interaction(
+        session_id="ses_12345678",
+        interaction_kind="form",
+        request_id="frm_ref",
+        answer={},
+        directory=str(tmp_path),
+    )
+    assert not err_done
+    assert res_done["status"] == "completed"
+    # Active ref is held across streaming and post-turn verification while the paused ref remains.
+    assert observed == [("stream", 1, 1), ("finalize", 1, 1)]
+    assert manager.active_turns == 0
+    assert manager.paused_turns == 0
     await svc.client.close()

@@ -32,7 +32,6 @@ DEFAULT_ENV = {
 }
 DEFAULT_TIMEOUT_SECONDS = 3600
 IGNORE_ENTRIES = (
-    ".opencode-serve.pid",
     ".agents/opencode/",
     ".agents/discovery/",
 )

@@ -12,10 +12,13 @@ import pytest
 from agy_opencode_mcp import cli, server
 from agy_opencode_mcp.config import ServerConfig
 from agy_opencode_mcp.state import (
+    OwnerDaemonEntry,
+    OwnerManifest,
     cleanup_orphan_pid,
     default_state_file,
     read_delegator_enabled,
     write_delegator_enabled,
+    write_owner_manifest,
     write_pid_file,
 )
 
@@ -26,11 +29,13 @@ ROOT = Path(__file__).resolve().parents[1]
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     state_file = tmp_path / "config" / "agy-opencode-state.json"
     pid_file = tmp_path / "run" / ".opencode-serve.pid"
+    runtime_dir = tmp_path / "runtime"
     monkeypatch.setenv("DELEGATION_STATE_FILE", str(state_file))
     monkeypatch.setenv("DELEGATION_PID_DIR", str(pid_file.parent))
+    monkeypatch.setenv("DELEGATION_RUNTIME_DIR", str(runtime_dir))
     monkeypatch.delenv("DELEGATION_DELEGATOR_STATE_FILE", raising=False)
     monkeypatch.delenv("OPENCODE_DELEGATOR_STATE_FILE", raising=False)
-    return {"state_file": state_file, "pid_file": pid_file}
+    return {"state_file": state_file, "pid_file": pid_file, "runtime_dir": runtime_dir}
 
 
 def _fake_run(recorded: list[list[str]], *, returncode: int = 0) -> Any:
@@ -121,6 +126,89 @@ def test_cli_graceful_when_agy_is_missing(
     assert payload["message"] == cli.DISABLE_MESSAGE
     assert payload["plugin"]["executed"] is False
     assert payload["plugin"]["ok"] is False
+
+
+def test_cli_status_reports_runtime_dir_and_disable_reaps_dead_owner_manifests(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_dir = isolated_env["runtime_dir"]
+    write_owner_manifest(
+        runtime_dir,
+        OwnerManifest(
+            mcp_pid=111,
+            started_at="live",
+            daemons=(OwnerDaemonEntry(canonical_root="/live", opencode_pid=5001, port=1111),),
+        ),
+    )
+    write_owner_manifest(
+        runtime_dir,
+        OwnerManifest(
+            mcp_pid=222,
+            started_at="dead",
+            daemons=(OwnerDaemonEntry(canonical_root="/dead", opencode_pid=5003, port=5555),),
+        ),
+    )
+
+    payload = cli.status()
+    assert payload["runtime_dir"] == str(runtime_dir)
+    assert sorted(item["mcp_pid"] for item in payload["manifests"]) == [111, 222]
+    dead_entry = next(item for item in payload["manifests"] if item["mcp_pid"] == 222)
+    assert dead_entry["daemons"] == [
+        {"canonical_root": "/dead", "opencode_pid": 5003, "port": 5555}
+    ]
+
+    terminated: list[int] = []
+    monkeypatch.setattr("agy_opencode_mcp.state.is_pid_alive", lambda pid: pid == 111)
+    monkeypatch.setattr("agy_opencode_mcp.state.is_opencode_pid_alive", lambda pid: pid in {5001, 5003})
+    monkeypatch.setattr("agy_opencode_mcp.state.terminate_pid", terminated.append)
+    monkeypatch.setattr(
+        cli,
+        "_run_agy_plugin",
+        lambda action, **kwargs: {
+            "command": ["agy", "plugin", action, "opencode-delegation"],
+            "executed": False,
+            "ok": True,
+            "returncode": 0,
+            "detail": "",
+        },
+    )
+
+    result = cli.disable()
+    assert result["enabled"] is False
+    assert result["reaped_pids"] == [5003]
+    assert terminated == [5003]
+    remaining = cli.status()["manifests"]
+    assert [item["mcp_pid"] for item in remaining] == [111]
+
+
+def test_cli_status_text_reports_runtime_dir_and_owner_manifests(
+    isolated_env: dict[str, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    runtime_dir = isolated_env["runtime_dir"]
+    write_owner_manifest(
+        runtime_dir,
+        OwnerManifest(
+            mcp_pid=111,
+            started_at="2026-01-02T03:04:05+00:00",
+            daemons=(OwnerDaemonEntry(canonical_root="/repo/a", opencode_pid=5001, port=4321),),
+        ),
+    )
+
+    rc = cli.main(["status"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert f"Runtime dir: {runtime_dir}" in out
+    assert "Owner manifests: 1" in out
+    assert "MCP PID 111" in out
+    assert "opencode PID 5001 port 4321 root /repo/a" in out
+
+    (runtime_dir / "mcp-111.json").unlink()
+    rc = cli.main(["status"])
+    assert rc == 0
+    out_empty = capsys.readouterr().out
+    assert f"Runtime dir: {runtime_dir}" in out_empty
+    assert "Owner manifests: none" in out_empty
 
 
 def test_cleanup_orphan_pid_used_by_cli_disable(

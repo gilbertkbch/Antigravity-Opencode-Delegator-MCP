@@ -10,7 +10,11 @@ import pytest
 
 from agy_opencode_mcp.config import ServerConfig
 from agy_opencode_mcp.daemon.credentials import EphemeralCredentials
-from agy_opencode_mcp.daemon.http_client import OpenCodeClient, OpenCodeHTTPError
+from agy_opencode_mcp.daemon.http_client import (
+    MODEL_WARMUP_RETRIES,
+    OpenCodeClient,
+    OpenCodeHTTPError,
+)
 from agy_opencode_mcp.daemon.manager import DaemonInfo, DaemonManager
 
 
@@ -101,6 +105,54 @@ async def test_http_client_extracts_model_variants(tmp_path: Path) -> None:
     assert variants == ["low", "high", "max"]
     assert await client.get_model_variants("opencode", "iceman-free", directory=tmp_path) == []
     assert await client.get_model_variants("opencode", "unknown-model", directory=tmp_path) == []
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_list_models_retries_while_cold_location_warms_up(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "id": "deepseek-v4.1-flash-free",
+                        "modelID": "deepseek-v4.1-flash-free",
+                        "providerID": "opencode",
+                        "variants": [{"id": "high"}],
+                    }
+                ]
+            },
+        )
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    models = await client.list_models(directory=tmp_path, retries=4, retry_delay_s=0.01)
+    assert [entry["id"] for entry in models] == ["deepseek-v4.1-flash-free"]
+    assert calls == 3
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_list_models_bounded_default_retries_when_always_empty(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"data": []})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    models = await client.list_models(directory=tmp_path, retry_delay_s=0)
+    assert models == []
+    assert calls == MODEL_WARMUP_RETRIES
     await client.close()
 
 
@@ -292,7 +344,15 @@ async def test_http_client_permission_form_and_session_permissions(tmp_path: Pat
     await client.reply_form("ses_perm1", "frm_1", {"confirm": True}, directory=tmp_path)
     await client.cancel_form("ses_perm1", "frm_1", directory=tmp_path)
 
-    assert seen[0] == ("POST", "/api/session", {"title": "t", "permissions": [{"action": "read", "resource": "*", "effect": "allow"}]})
+    assert seen[0] == (
+        "POST",
+        "/api/session",
+        {
+            "location": {"directory": str(tmp_path.resolve())},
+            "title": "t",
+            "permissions": [{"action": "read", "resource": "*", "effect": "allow"}],
+        },
+    )
     assert seen[2] == ("POST", "/api/session/ses_perm1/permission/perm_1/reply", {"decision": "once", "message": "ok"})
     assert seen[4] == ("POST", "/api/session/ses_perm1/form/frm_1/reply", {"answer": {"confirm": True}})
     assert seen[5] == ("DELETE", "/api/session/ses_perm1/form/frm_1", None)

@@ -33,7 +33,7 @@ from ...contract.validate import (
     validate_discover_order,
 )
 from ...daemon.http_client import OpenCodeClient, OpenCodeHTTPError, extract_model_identity
-from ...daemon.manager import DaemonManager, DaemonStartupError
+from ...daemon.manager import DaemonManager, DaemonPool, DaemonStartupError, coerce_daemon_pool
 from ...stream.interactions import InteractionCallback
 from ...stream.sanitize import sanitize_text
 from ...stream.token_guard import ProgressCallback, TokenGuard
@@ -142,6 +142,7 @@ class _PausedTurn:
     secrets: list[str]
     pending_interaction: PendingInteraction
     worker_elapsed_s: float = 0.0
+    daemon_handle: DaemonManager | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,12 +164,12 @@ class DelegationService:
     def __init__(
         self,
         config: ServerConfig,
-        daemon: DaemonManager,
+        daemon: DaemonPool | DaemonManager,
         client: OpenCodeClient,
         locks: SessionLockManager | None = None,
     ) -> None:
         self.config = config
-        self.daemon = daemon
+        self.daemon = coerce_daemon_pool(daemon)
         self.client = client
         self.locks = locks or SessionLockManager()
         self._paused_turns: dict[str, _PausedTurn] = {}
@@ -239,7 +240,7 @@ class DelegationService:
                 client=self.client,
             )
         except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
-            summary = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+            summary = sanitize_text(str(exc), self.daemon.all_secret_values())
             return (
                 _build_failure_result(session_id=session_id, verification=verification, summary=summary),
                 True,
@@ -295,7 +296,7 @@ class DelegationService:
                 client=self.client,
             )
         except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
-            summary = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+            summary = sanitize_text(str(exc), self.daemon.all_secret_values())
             return (_discover_failure_result(session_id=session_id, summary=summary), True)
 
         async def _finalize(
@@ -336,21 +337,23 @@ class DelegationService:
         """Execute a validated order under its session lock and map pause/transport outcomes."""
         async with self.locks.get(lock_key):
             try:
-                turn = await self._execute_turn(
-                    session_id=order.session_id,
-                    repo_root=order.repo_root,
-                    title=title,
-                    prompt_text=prompt_text,
-                    model=order.model,
-                    limits=order.limits,
-                    authorized_paths=authorized_paths,
-                    on_progress=on_progress,
-                    on_interaction=on_interaction,
-                )
-                if turn.pending_interaction is not None:
-                    self._record_paused_turn(order, turn, authorized_paths)
-                    return needs_input(order, turn.session_id, turn.pending_interaction), False
-                return await finalize(order, turn)
+                async with self.daemon.acquire(order.repo_root) as daemon_handle:
+                    turn = await self._execute_turn(
+                        session_id=order.session_id,
+                        repo_root=order.repo_root,
+                        title=title,
+                        prompt_text=prompt_text,
+                        model=order.model,
+                        limits=order.limits,
+                        authorized_paths=authorized_paths,
+                        on_progress=on_progress,
+                        on_interaction=on_interaction,
+                        daemon_handle=daemon_handle,
+                    )
+                    if turn.pending_interaction is not None:
+                        self._record_paused_turn(order, turn, authorized_paths, daemon_handle)
+                        return needs_input(order, turn.session_id, turn.pending_interaction), False
+                    return await finalize(order, turn)
             except (DaemonStartupError, OpenCodeHTTPError) as exc:
                 return transport_failure(order, self._format_transport_error(exc, order.model)), True
 
@@ -382,45 +385,72 @@ class DelegationService:
         *,
         session_id: str | None = None,
         directory: str | None = None,
+        scope: Literal["session", "global"] = "session",
+        session_disabled: bool = False,
     ) -> ServerControlResult:
-        """Inspect daemon status, force a clean restart, abort a turn, or toggle delegation tools."""
+        """Inspect daemon status, force a clean restart, abort a turn, or toggle delegation tools.
+
+        `session_disabled` reflects a process-local (session-scoped) disable so `status` does not
+        auto-spawn a daemon while the delegator is effectively off for this MCP process.
+        """
         target_dir = Path(directory).expanduser().resolve() if directory else None
 
         if action == "status":
-            outcome = await self._control_status(target_dir)
+            outcome = await self._control_status(target_dir, session_disabled=session_disabled)
         elif action == "restart":
             outcome = await self._control_restart(target_dir)
         elif action == "abort":
             outcome = await self._control_abort(session_id, target_dir)
         elif action in {"enable", "disable"}:
-            outcome = await self._control_set_enabled(action == "enable")
+            outcome = await self._control_set_enabled(action == "enable", scope=scope)
         else:  # pragma: no cover - guarded by Literal validation
             raise ValidationError(f"Unknown server control action: {action!r}.")
 
-        info = self.daemon.info()
+        daemon_status, daemon_statuses = self.daemon_statuses(target_dir)
         return ServerControlResult(
-            daemon=DaemonStatus(
-                state=info.state,
-                pid=info.pid,
-                port=info.port,
-                hostname=info.hostname,
-                cwd=info.cwd,
-                uptime_s=info.uptime_s,
-                restarts=info.restarts,
-                version=info.version,
-            ),
+            daemon=daemon_status,
+            daemons=daemon_statuses,
             aborted=outcome.aborted,
             message=outcome.message,
             delegator_enabled=outcome.delegator_enabled,
         )
 
-    async def _control_status(self, target_dir: Path | None) -> _ControlOutcome:
+    def daemon_statuses(self, target_dir: Path | None = None) -> tuple[DaemonStatus, list[DaemonStatus]]:
+        """Return `(target_daemon_status, all_pooled_daemon_statuses)` for the current pool snapshot."""
+        info = self._current_info(target_dir)
+        return self._daemon_status(info), [self._daemon_status(entry) for entry in self.daemon.info_all()]
+
+    @staticmethod
+    def _daemon_status(info: Any) -> DaemonStatus:
+        return DaemonStatus(
+            state=info.state,
+            pid=info.pid,
+            port=info.port,
+            hostname=info.hostname,
+            cwd=info.cwd,
+            uptime_s=info.uptime_s,
+            restarts=info.restarts,
+            version=info.version,
+        )
+
+    def _current_info(self, target_dir: Path | None) -> Any:
+        return self.daemon.info(target_dir) if target_dir is not None else self.daemon.info()
+
+    async def _control_status(
+        self,
+        target_dir: Path | None,
+        *,
+        session_disabled: bool = False,
+    ) -> _ControlOutcome:
         enabled = read_delegator_enabled(self.config.state_file)
-        if enabled and self.config.auto_serve and self.daemon.info().state == "stopped":
+        effective_enabled = enabled and not session_disabled
+        info = self._current_info(target_dir)
+        if effective_enabled and self.config.auto_serve and info.state == "stopped":
             await self.daemon.ensure_running(target_dir)
+            info = self._current_info(target_dir)
         return _ControlOutcome(
-            delegator_enabled=enabled,
-            message=f"Daemon is {self.daemon.info().state}.",
+            delegator_enabled=effective_enabled,
+            message=f"Daemon is {info.state}.",
         )
 
     async def _control_restart(self, target_dir: Path | None) -> _ControlOutcome:
@@ -441,15 +471,22 @@ class DelegationService:
             aborted=aborted,
         )
 
-    async def _control_set_enabled(self, enabled: bool) -> _ControlOutcome:
+    async def _control_set_enabled(
+        self,
+        enabled: bool,
+        *,
+        scope: Literal["session", "global"] = "session",
+    ) -> _ControlOutcome:
         if enabled:
             write_delegator_enabled(self.config.state_file, True)
             return _ControlOutcome(
                 delegator_enabled=True,
                 message="Opencode delegate has been successfully turned on.",
             )
-        await self.daemon.stop()
-        write_delegator_enabled(self.config.state_file, False)
+        # Session-scoped disable affects only this MCP process; global disable persists the state file.
+        # Tool hiding, draining, and pool shutdown are coordinated by the server toggle controller.
+        if scope == "global":
+            write_delegator_enabled(self.config.state_file, False)
         return _ControlOutcome(
             delegator_enabled=False,
             message="Opencode delegate has been successfully turned off.",
@@ -506,7 +543,7 @@ class DelegationService:
             except (DaemonStartupError, OpenCodeHTTPError) as exc:
                 if paused is not None:
                     self._paused_turns[cleaned_sid] = paused
-                err_text = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+                err_text = sanitize_text(str(exc), self.daemon.all_secret_values())
                 return {"status": "failed", "session_id": cleaned_sid, "summary": err_text}, True
 
             if paused is None:
@@ -519,12 +556,24 @@ class DelegationService:
                 }, False
 
             paused.guard.mark_interaction_resolved(interaction_kind, cleaned_req)
-            return await self._resume_paused_turn(
-                paused,
-                session_id=cleaned_sid,
-                on_progress=on_progress,
-                on_interaction=on_interaction,
-            )
+            try:
+                if paused.daemon_handle is not None:
+                    # Hold an active-turn reference for the entire resume stream + post-turn verification
+                    # so idle eviction / drain cannot stop the daemon mid-resume.
+                    self.daemon.retain(paused.daemon_handle)
+                try:
+                    return await self._resume_paused_turn(
+                        paused,
+                        session_id=cleaned_sid,
+                        on_progress=on_progress,
+                        on_interaction=on_interaction,
+                    )
+                finally:
+                    if paused.daemon_handle is not None:
+                        self.daemon.release(paused.daemon_handle)
+            finally:
+                if paused.daemon_handle is not None:
+                    self.daemon.release_paused(paused.daemon_handle)
 
     @staticmethod
     def _validate_reply_input(
@@ -582,9 +631,13 @@ class DelegationService:
                 on_progress=on_progress,
                 on_interaction=on_interaction,
                 initial_since_ts=paused.since_ts,
+                daemon_handle=paused.daemon_handle,
             )
             stream.worker_elapsed_s += paused.worker_elapsed_s
             if stream.pending_interaction is not None:
+                if paused.daemon_handle is not None:
+                    # Transfer the paused reference to the re-recorded paused turn.
+                    self.daemon.retain_paused(paused.daemon_handle)
                 self._paused_turns[session_id] = replace(
                     paused,
                     pending_interaction=stream.pending_interaction,
@@ -624,9 +677,10 @@ class DelegationService:
         authorized_paths: Sequence[str],
         on_progress: ProgressCallback | None,
         on_interaction: InteractionCallback | None = None,
+        daemon_handle: DaemonManager | None = None,
     ) -> TurnOutcome:
         """Ensure the daemon, stream one turn, and capture scope/telemetry state."""
-        await self.daemon.ensure_running(repo_root)
+        dm = daemon_handle or await self.daemon.ensure_running(repo_root)
         pre_snapshot = await snapshot_working_tree(repo_root)
 
         active_session_id = session_id
@@ -634,7 +688,7 @@ class DelegationService:
             created = await self.client.create_session(title=title, directory=repo_root)
             active_session_id = str(created["id"])
 
-        secrets = self.daemon.credentials.secret_values()
+        secrets = dm.credentials.secret_values()
         guard = TokenGuard(
             session_id=active_session_id,
             max_output_chars=limits.max_output_chars,
@@ -650,6 +704,7 @@ class DelegationService:
             guard=guard,
             on_progress=on_progress,
             on_interaction=on_interaction,
+            daemon_handle=dm,
         )
         if stream.pending_interaction is not None:
             return self._make_turn_outcome(
@@ -737,8 +792,11 @@ class DelegationService:
         order: ValidatedOrder,
         turn: TurnOutcome,
         authorized_paths: Sequence[str],
+        daemon_handle: DaemonManager | None = None,
     ) -> None:
         assert turn.pending_interaction is not None
+        if daemon_handle is not None:
+            self.daemon.retain_paused(daemon_handle)
         self._paused_turns[turn.session_id] = _PausedTurn(
             order=order,
             pre_snapshot=turn.pre_snapshot,
@@ -749,6 +807,7 @@ class DelegationService:
             secrets=turn.secrets,
             pending_interaction=turn.pending_interaction,
             worker_elapsed_s=turn.worker_elapsed_s,
+            daemon_handle=daemon_handle,
         )
 
     @staticmethod
@@ -787,7 +846,7 @@ class DelegationService:
         exc: DaemonStartupError | OpenCodeHTTPError,
         model: ModelSpec,
     ) -> str:
-        err_summary = sanitize_text(str(exc), self.daemon.credentials.secret_values())
+        err_summary = sanitize_text(str(exc), self.daemon.all_secret_values())
         if isinstance(exc, OpenCodeHTTPError):
             err_summary += format_model_fallback_hint(err_summary, model)
         return err_summary

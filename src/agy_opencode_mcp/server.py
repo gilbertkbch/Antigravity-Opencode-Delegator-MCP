@@ -30,8 +30,12 @@ from .contract.models import (
 )
 from .contract.validate import ValidationError
 from .daemon.http_client import OpenCodeClient, OpenCodeHTTPError
-from .daemon.manager import DaemonManager, DaemonStartupError
-from .state import read_delegator_enabled, state_file_signature
+from .daemon.manager import DaemonPool, DaemonStartupError
+from .state import (
+    cleanup_dead_owner_daemons,
+    read_delegator_enabled,
+    state_file_signature,
+)
 from .stream.interactions import make_mcp_interaction_handler
 from .tools.delegation import DelegationService, ProgressCallback
 
@@ -44,6 +48,8 @@ DELEGATION_TOOL_NAMES: tuple[str, ...] = (
     "opencode_reply_interaction",
 )
 STATE_WATCH_INTERVAL_S = 0.1
+DRAIN_TIMEOUT_S = 30.0
+IDLE_EVICT_MAX_INTERVAL_S = 30.0
 _ORIGINAL_STDIO_SERVER = stdio_server
 
 ToolSpec = tuple[Callable[..., Any], dict[str, Any]]
@@ -113,6 +119,7 @@ class DelegationMCPServer(MCPServer):
         self.state_file: Path | None = None
         self._active_sessions = _SessionRegistry()
         self._state_watcher_task: asyncio.Task[None] | None = None
+        self._idle_evict_task: asyncio.Task[None] | None = None
 
     def set_lifespan(self, lifespan: Callable[[MCPServer], Any]) -> None:
         """Install the lifespan after construction so wiring avoids forward references."""
@@ -174,7 +181,7 @@ class AppState:
     """Lifespan-managed server state."""
 
     config: ServerConfig
-    daemon: DaemonManager
+    daemon: DaemonPool
     client: OpenCodeClient
     service: DelegationService
 
@@ -185,7 +192,7 @@ class _ToolToggleController:
     def __init__(
         self,
         mcp: DelegationMCPServer,
-        daemon: DaemonManager,
+        daemon: DaemonPool,
         specs: dict[str, ToolSpec],
         control_spec: ToolSpec,
         sessions: _SessionRegistry,
@@ -198,6 +205,8 @@ class _ToolToggleController:
         self._sessions = sessions
         self._state_file = state_file
         self._toggle_lock = asyncio.Lock()
+        self._session_disabled = False
+        self._toggle_generation = 0
 
     def register_initial_tools(self, *, enabled: bool) -> None:
         # Register in the historical order so existing tool listings stay stable.
@@ -233,14 +242,32 @@ class _ToolToggleController:
         *,
         session: Any | None = None,
         force_notify: bool = False,
-        stop_daemon: bool = False,
-    ) -> None:
+    ) -> int:
+        """Sync tool visibility + notify and bump the toggle generation. Caller holds `_toggle_lock`."""
         changed = self._mcp.delegator_enabled != enabled
-        if stop_daemon and not enabled:
-            await self._daemon.stop()
         await self.sync_tools(enabled)
         if force_notify or changed:
             await self._sessions.notify_tools_changed(session)
+        self._toggle_generation += 1
+        return self._toggle_generation
+
+    async def _drain_and_stop(self, generation: int) -> bool:
+        """Wait for in-flight turns without holding `_toggle_lock`, then stop the pool if still current.
+
+        Keeping the lock free during the up-to-30s drain lets `abort` and `status` requests stay
+        responsive. If a newer enable/disable superseded this one, freshly used daemons are left alone.
+        """
+        try:
+            idle = await self._daemon.wait_until_idle(timeout_s=DRAIN_TIMEOUT_S)
+            if not idle:
+                logger.debug("Draining timed out after %.1fs; stopping pooled daemons.", DRAIN_TIMEOUT_S)
+        except Exception:
+            logger.debug("Draining active turns failed", exc_info=True)
+        async with self._toggle_lock:
+            if generation != self._toggle_generation:
+                return False
+            await self._daemon.stop_all()
+        return True
 
     async def apply_enabled(
         self,
@@ -251,12 +278,13 @@ class _ToolToggleController:
         stop_daemon: bool = False,
     ) -> None:
         async with self._toggle_lock:
-            await self._apply_enabled_locked(
+            generation = await self._apply_enabled_locked(
                 enabled,
                 session=session,
                 force_notify=force_notify,
-                stop_daemon=stop_daemon,
             )
+        if stop_daemon and not enabled:
+            await self._drain_and_stop(generation)
 
     async def handle_control(
         self,
@@ -265,23 +293,63 @@ class _ToolToggleController:
         *,
         session_id: str | None = None,
         directory: str | None = None,
+        scope: Literal["session", "global"] = "session",
         session: Any | None = None,
     ) -> ServerControlResult:
-        async with self._toggle_lock:
+        if action in {"enable", "disable"}:
+            enabled = action == "enable"
+            async with self._toggle_lock:
+                result = await service.server_control(
+                    action,
+                    session_id=session_id,
+                    directory=directory,
+                    scope=scope,
+                )
+                self._session_disabled = (not enabled) and scope == "session"
+                generation = await self._apply_enabled_locked(
+                    enabled,
+                    session=session,
+                    force_notify=True,
+                )
+            if action == "disable":
+                await self._drain_and_stop(generation)
+                # Rebuild status *after* the drain/stop so disable never reports a stale "ready" daemon.
+                target_dir = Path(directory).expanduser().resolve() if directory else None
+                daemon_status, daemon_statuses = service.daemon_statuses(target_dir)
+                result = result.model_copy(
+                    update={"daemon": daemon_status, "daemons": daemon_statuses}
+                )
+            return result
+
+        if action == "status":
+            session_disabled = self._session_disabled
             result = await service.server_control(
                 action,
                 session_id=session_id,
                 directory=directory,
+                scope=scope,
+                session_disabled=session_disabled,
             )
-            if action in {"enable", "disable"}:
-                await self._apply_enabled_locked(
-                    action == "enable",
-                    session=session,
-                    force_notify=True,
-                )
-            elif action == "status" and result.delegator_enabled != self._mcp.delegator_enabled:
-                await self._apply_enabled_locked(result.delegator_enabled, session=session)
+            if session_disabled:
+                if result.delegator_enabled != self._mcp.delegator_enabled:
+                    result = result.model_copy(
+                        update={"delegator_enabled": self._mcp.delegator_enabled}
+                    )
+            elif result.delegator_enabled != self._mcp.delegator_enabled:
+                async with self._toggle_lock:
+                    if (
+                        not self._session_disabled
+                        and result.delegator_enabled != self._mcp.delegator_enabled
+                    ):
+                        await self._apply_enabled_locked(result.delegator_enabled, session=session)
             return result
+
+        return await service.server_control(
+            action,
+            session_id=session_id,
+            directory=directory,
+            scope=scope,
+        )
 
     async def watch_state_file(self, last_signature: tuple[int, int, int] | None) -> None:
         while True:
@@ -291,14 +359,14 @@ class _ToolToggleController:
                 continue
             last_signature = signature
             enabled = read_delegator_enabled(self._state_file)
+            generation: int | None = None
             async with self._toggle_lock:
                 if enabled == self._mcp.delegator_enabled:
                     continue
-                await self._apply_enabled_locked(
-                    enabled,
-                    force_notify=True,
-                    stop_daemon=not enabled,
-                )
+                self._session_disabled = False
+                generation = await self._apply_enabled_locked(enabled, force_notify=True)
+            if not enabled and generation is not None:
+                await self._drain_and_stop(generation)
 
 
 def _server_control_spec(fn: Callable[..., Any]) -> ToolSpec:
@@ -309,7 +377,9 @@ def _server_control_spec(fn: Callable[..., Any]) -> ToolSpec:
             "title": "Control OpenCode Daemon",
             "description": (
                 "Inspect daemon health/status ('status'), force a restart ('restart'), abort a turn ('abort'), "
-                "or turn delegation tools on/off ('enable'/'disable')."
+                "or turn delegation tools on/off ('enable'/'disable'). For disable, `scope='session'` "
+                "(default) affects only this MCP process, while `scope='global'` persists the toggle for all "
+                "sibling MCP processes."
             ),
             "annotations": ToolAnnotations(
                 read_only_hint=False,
@@ -321,10 +391,20 @@ def _server_control_spec(fn: Callable[..., Any]) -> ToolSpec:
     )
 
 
+async def _periodic_idle_eviction(pool: DaemonPool, interval_s: float) -> None:
+    """Evict idle pooled daemons once per interval while the lifespan is active."""
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await pool.evict_idle()
+        except Exception:
+            logger.debug("Periodic idle daemon eviction failed", exc_info=True)
+
+
 def create_server(config: ServerConfig | None = None) -> MCPServer:
     """Create and configure the `agy-opencode-delegation-mcp` MCP server."""
     cfg = config or ServerConfig.from_env()
-    daemon = DaemonManager(cfg)
+    daemon = DaemonPool(cfg)
     client = OpenCodeClient(daemon)
     service = DelegationService(cfg, daemon, client)
     state_file = cfg.state_file
@@ -419,6 +499,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         action: Literal["status", "restart", "abort", "enable", "disable"] = "status",
         session_id: str | None = None,
         directory: str | None = None,
+        scope: Literal["session", "global"] = "session",
         ctx: Context | None = None,
     ) -> CallToolResult:
         try:
@@ -428,6 +509,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
                 action,
                 session_id=session_id,
                 directory=directory,
+                scope=scope,
                 session=session,
             )
             return _tool_result(res.model_dump(), is_error=False)
@@ -478,23 +560,39 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[AppState]:
+        try:
+            await asyncio.to_thread(cleanup_dead_owner_daemons, cfg.runtime_dir)
+        except Exception:
+            logger.debug("Owner manifest sweep failed", exc_info=True)
         watcher_task = asyncio.create_task(controller.watch_state_file(initial_state_signature))
         mcp._state_watcher_task = watcher_task
+        evict_task: asyncio.Task[None] | None = None
+        if cfg.daemon_idle_ttl_s > 0:
+            evict_interval = min(
+                IDLE_EVICT_MAX_INTERVAL_S, max(0.05, cfg.daemon_idle_ttl_s / 2)
+            )
+            evict_task = asyncio.create_task(_periodic_idle_eviction(daemon, evict_interval))
+        mcp._idle_evict_task = evict_task
         try:
             yield app_state
         finally:
-            watcher_task.cancel()
-            try:
-                await watcher_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.debug("delegator state watcher stopped with error", exc_info=True)
-            finally:
-                if mcp._state_watcher_task is watcher_task:
-                    mcp._state_watcher_task = None
-                await client.close()
-                await daemon.stop()
+            background_tasks = [task for task in (watcher_task, evict_task) if task is not None]
+            for task in background_tasks:
+                task.cancel()
+            for task in background_tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.debug("background task stopped with error", exc_info=True)
+            if mcp._state_watcher_task is watcher_task:
+                mcp._state_watcher_task = None
+            if mcp._idle_evict_task is evict_task:
+                mcp._idle_evict_task = None
+            await client.close()
+            await daemon.stop_all()
+            await daemon.remove_manifest()
 
     mcp.set_lifespan(lifespan)
     return mcp

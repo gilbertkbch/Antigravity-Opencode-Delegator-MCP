@@ -87,18 +87,22 @@ async def test_daemon_manager_spawns_captures_port_and_password_and_stops(tmp_pa
     assert info.pid == 43210
     assert info.version == "2.5.0"
     assert "--port" in spawned_cmds[0] and "0" in spawned_cmds[0]
-    assert cfg.pid_file.is_file()
+    # v0.4.0: daemons no longer write the legacy static `.opencode-serve.pid` inside target repos.
+    assert not cfg.pid_file.exists()
     assert mgr.credentials.is_set
+    assert info.cwd == str(tmp_path.resolve())
 
     await mgr.stop()
     assert fake_proc.terminated
     assert not mgr.credentials.is_set
-    assert not cfg.pid_file.is_file()
+    assert not cfg.pid_file.exists()
     assert mgr.info().state == "stopped"
 
 
 @pytest.mark.asyncio
-async def test_daemon_manager_restarts_when_directory_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_daemon_manager_is_pinned_and_directory_switch_does_not_kill_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dir_a = tmp_path / "repo_a"
     dir_b = tmp_path / "repo_b"
     dir_a.mkdir()
@@ -128,11 +132,13 @@ async def test_daemon_manager_restarts_when_directory_changes(tmp_path: Path, mo
     info1 = await mgr.ensure_running(dir_a)
     info2 = await mgr.ensure_running(dir_b)
 
-    assert len(procs) == 2
-    assert procs[0].terminated
+    # The manager is pinned to its canonical root; switching target directories must not restart it.
+    assert len(procs) == 1
+    assert not procs[0].terminated
     assert info1.port == 51000
-    assert info2.port == 51001
-    assert cwds == [str(dir_a.resolve()), str(dir_b.resolve())]
+    assert info2.port == 51000
+    assert info2.cwd == str(dir_a.resolve())
+    assert cwds == [str(dir_a.resolve())]
     await mgr.stop()
 
 
@@ -171,7 +177,7 @@ async def test_ensure_running_respects_disabled_auto_serve_but_restart_starts(
     assert len(spawned) == 1
 
     await mgr.stop()
-    assert not cfg.pid_file.is_file()
+    assert not cfg.pid_file.exists()
 
 
 @pytest.mark.asyncio
@@ -264,4 +270,4 @@ async def test_live_opencode_serve_smoke(tmp_path: Path) -> None:
     finally:
         await client.close()
         await mgr.stop()
-        assert not cfg.pid_file.is_file()
+        assert not cfg.pid_file.exists()

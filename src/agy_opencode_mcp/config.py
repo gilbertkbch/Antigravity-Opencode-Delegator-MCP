@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
-from .state import default_state_file
+from .state import default_runtime_dir, default_state_file
 
 
 DEFAULT_PROVIDER = "opencode"
@@ -64,6 +64,9 @@ class ServerConfig:
     governor_enabled: bool = True
     soft_deadline_fraction: float = 0.8
     wrapup_reserve_s: int = 90
+    runtime_dir: Path = field(default_factory=default_runtime_dir)
+    max_daemons: int = 8
+    daemon_idle_ttl_s: int = 1800
 
     @classmethod
     def from_env(cls, default_directory: Path | None = None) -> "ServerConfig":
@@ -80,6 +83,10 @@ class ServerConfig:
             if state_raw
             else default_state_file()
         )
+        runtime_raw = _env_value("DELEGATION_RUNTIME_DIR")
+        runtime_dir = Path(runtime_raw).expanduser() if runtime_raw else default_runtime_dir()
+        max_daemons = max(1, _env_number("DELEGATION_MAX_DAEMONS", 8, int))
+        daemon_idle_ttl_s = _env_number("DELEGATION_DAEMON_IDLE_TTL_S", 1800, int)
         return cls(
             opencode_bin=_env_value("OPENCODE_BIN"),
             opencode_port=_env_number("OPENCODE_PORT", 0, int),
@@ -99,6 +106,9 @@ class ServerConfig:
             governor_enabled=_env_bool("DELEGATION_GOVERNOR_ENABLED", True),
             soft_deadline_fraction=_env_number("DELEGATION_SOFT_DEADLINE_FRACTION", 0.8, float),
             wrapup_reserve_s=_env_number("DELEGATION_WRAPUP_RESERVE_S", 90, int),
+            runtime_dir=runtime_dir,
+            max_daemons=max_daemons,
+            daemon_idle_ttl_s=daemon_idle_ttl_s,
         )
 
     @property

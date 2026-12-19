@@ -11,8 +11,10 @@ from typing import Any
 
 from .config import ServerConfig
 from .state import (
+    cleanup_dead_owner_daemons,
     cleanup_orphan_pid,
     is_opencode_pid_alive,
+    list_owner_manifests,
     read_delegator_enabled,
     read_pid_file,
     write_delegator_enabled,
@@ -52,17 +54,28 @@ def _run_agy_plugin(action: str, *, plugin_name: str = PLUGIN_NAME) -> dict[str,
 
 
 def status(config: ServerConfig | None = None) -> dict[str, Any]:
-    """Return the persisted delegator toggle state and daemon PID metadata."""
+    """Return the persisted delegator toggle state, legacy PID metadata, and owner manifests."""
     cfg = config or ServerConfig.from_env()
     state_file = cfg.state_file
     pid_file = cfg.pid_file
     pid = read_pid_file(pid_file)
+    manifests = [
+        {
+            "path": str(path),
+            "mcp_pid": manifest.mcp_pid,
+            "started_at": manifest.started_at,
+            "daemons": [entry.to_dict() for entry in manifest.daemons],
+        }
+        for path, manifest in list_owner_manifests(cfg.runtime_dir)
+    ]
     return {
         "enabled": read_delegator_enabled(state_file),
         "state_file": str(state_file),
         "pid_file": str(pid_file),
         "pid": pid,
         "pid_alive": bool(pid is not None and is_opencode_pid_alive(pid)),
+        "runtime_dir": str(cfg.runtime_dir),
+        "manifests": manifests,
     }
 
 
@@ -70,21 +83,26 @@ def set_enabled(enabled: bool, config: ServerConfig | None = None) -> dict[str, 
     """Persist the enabled flag, sync the companion plugin, and clean up daemon PIDs on disable."""
     cfg = config or ServerConfig.from_env()
     state_file = cfg.state_file
+    reaped: list[int] = []
     if enabled:
         write_delegator_enabled(state_file, True)
         plugin = _run_agy_plugin("enable")
         message = ENABLE_MESSAGE
     else:
         write_delegator_enabled(state_file, False)
+        reaped = cleanup_dead_owner_daemons(cfg.runtime_dir)
         cleanup_orphan_pid(cfg.pid_file)
         plugin = _run_agy_plugin("disable")
         message = DISABLE_MESSAGE
-    return {
+    payload: dict[str, Any] = {
         "enabled": enabled,
         "state_file": str(state_file),
         "message": message,
         "plugin": plugin,
     }
+    if not enabled:
+        payload["reaped_pids"] = reaped
+    return payload
 
 
 def enable(config: ServerConfig | None = None) -> dict[str, Any]:
@@ -136,6 +154,28 @@ def _emit(payload: dict[str, Any], *, json_output: bool) -> None:
     print(f"State file: {payload['state_file']}")
     print(f"PID file: {payload['pid_file']}")
     print(f"PID: {payload['pid'] if payload['pid'] is not None else 'none'}")
+    runtime_dir = payload.get("runtime_dir")
+    if runtime_dir:
+        print(f"Runtime dir: {runtime_dir}")
+    manifests = payload.get("manifests") or []
+    if not manifests:
+        print("Owner manifests: none")
+        return
+    print(f"Owner manifests: {len(manifests)}")
+    for manifest in manifests:
+        started_at = manifest.get("started_at") or "unknown"
+        print(f"  MCP PID {manifest.get('mcp_pid')} (started {started_at}):")
+        daemons = manifest.get("daemons") or []
+        if not daemons:
+            print("    (no pooled daemons)")
+            continue
+        for daemon in daemons:
+            port = daemon.get("port")
+            port_text = port if port is not None else "none"
+            print(
+                f"    - opencode PID {daemon.get('opencode_pid')} "
+                f"port {port_text} root {daemon.get('canonical_root')}"
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

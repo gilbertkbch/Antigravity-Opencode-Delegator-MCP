@@ -640,7 +640,7 @@ async def test_fallback_poll_detects_session_error_and_dead_daemon(tmp_path: Pat
     svc2.fallback_poll_interval_s = 0.03
     dead_proc = MagicMock()
     dead_proc.poll.return_value = 1
-    svc2.daemon._process = dead_proc
+    svc2.daemon.manager._process = dead_proc
 
     async def hanging_stream(directory: Path | None = None):  # type: ignore[no-untyped-def]
         yield {"type": "server.connected", "data": {}}

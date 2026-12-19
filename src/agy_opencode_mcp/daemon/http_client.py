@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 
-from .manager import DaemonManager
+from .manager import DaemonManager, DaemonPool, SingleDaemonPool, coerce_daemon_pool
+
+# A cold location can briefly answer `GET /api/model` with an empty list while the daemon
+# warms its project/model registry; retry briefly before reporting "no models".
+MODEL_WARMUP_RETRIES = 5
+MODEL_WARMUP_DELAY_S = 0.2
 
 
 def extract_model_identity(entry: dict[str, Any]) -> tuple[str, str]:
@@ -32,15 +39,32 @@ class OpenCodeHTTPError(RuntimeError):
 class OpenCodeClient:
     """Connection-pooled HTTP client with Basic auth injection and crash retry."""
 
-    def __init__(self, daemon: DaemonManager, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        daemon: DaemonPool | SingleDaemonPool | DaemonManager,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.daemon = daemon
+        self._pool = coerce_daemon_pool(daemon)
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+
+    def _target_dir(self, directory: Path | None) -> Path:
+        target = directory or self._pool.config.default_directory
+        return Path(target).expanduser().resolve()
+
+    @staticmethod
+    def _location_headers(dm: DaemonManager, target_dir: Path) -> dict[str, str]:
+        return {
+            "Authorization": dm.credentials.auth_header(),
+            "x-opencode-directory": quote(str(target_dir.resolve()), safe=""),
+        }
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             kwargs: dict[str, Any] = {
-                "limits": httpx.Limits(max_keepalive_connections=10, max_connections=20),
+                "limits": httpx.Limits(max_keepalive_connections=40, max_connections=100),
                 "timeout": httpx.Timeout(30.0, connect=5.0, read=120.0),
             }
             if self._transport is not None:
@@ -56,16 +80,18 @@ class OpenCodeClient:
 
     async def _send(
         self,
+        dm: DaemonManager,
         method: str,
         path: str,
         *,
+        target_dir: Path,
         json_body: dict[str, Any] | None,
         timeout: float | httpx.Timeout | None,
     ) -> httpx.Response:
         return await self._get_client().request(
             method,
-            f"{self.daemon.base_url}{path}",
-            headers={"Authorization": self.daemon.credentials.auth_header()},
+            f"{dm.base_url}{path}",
+            headers=self._location_headers(dm, target_dir),
             json=json_body,
             timeout=timeout,
         )
@@ -96,20 +122,28 @@ class OpenCodeClient:
         retry_on_disconnect: bool = True,
         verify_health: bool = True,
     ) -> Any:
-        await self.daemon.ensure_running(directory, verify_health=verify_health)
-        attempts = 2 if retry_on_disconnect else 1
+        target_dir = self._target_dir(directory)
+        async with self._pool.acquire(target_dir, verify_health=verify_health) as dm:
+            attempts = 2 if retry_on_disconnect else 1
 
-        for attempt in range(attempts):
-            try:
-                resp = await self._send(method, path, json_body=json_body, timeout=timeout)
-            except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
-                if attempt == 0 and retry_on_disconnect:
-                    await self.daemon.restart(directory)
-                    continue
-                raise OpenCodeHTTPError(503, f"Connection to OpenCode daemon failed: {exc}") from exc
-            return self._decode_response(resp)
+            for attempt in range(attempts):
+                try:
+                    resp = await self._send(
+                        dm,
+                        method,
+                        path,
+                        target_dir=target_dir,
+                        json_body=json_body,
+                        timeout=timeout,
+                    )
+                except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                    if attempt == 0 and retry_on_disconnect:
+                        dm = await self._pool.restart(target_dir)
+                        continue
+                    raise OpenCodeHTTPError(503, f"Connection to OpenCode daemon failed: {exc}") from exc
+                return self._decode_response(resp)
 
-        raise OpenCodeHTTPError(503, "Failed to reach OpenCode daemon")
+            raise OpenCodeHTTPError(503, "Failed to reach OpenCode daemon")
 
     @staticmethod
     def _unwrap_data(payload: Any) -> Any:
@@ -131,9 +165,25 @@ class OpenCodeClient:
         payload = await self._request("GET", "/api/info", directory=directory)
         return self._unwrap_dict(payload)
 
-    async def list_models(self, directory: Path | None = None) -> list[dict[str, Any]]:
-        payload = await self._request("GET", "/api/model", directory=directory)
-        return self._unwrap_list(payload)
+    async def list_models(
+        self,
+        directory: Path | None = None,
+        *,
+        retries: int | None = None,
+        retry_delay_s: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Enumerate models, retrying briefly while a cold location's model list warms up."""
+        attempts = MODEL_WARMUP_RETRIES if retries is None else max(1, int(retries))
+        delay = MODEL_WARMUP_DELAY_S if retry_delay_s is None else max(0.0, float(retry_delay_s))
+        models: list[dict[str, Any]] = []
+        for attempt in range(attempts):
+            payload = await self._request("GET", "/api/model", directory=directory)
+            models = self._unwrap_list(payload)
+            if models:
+                return models
+            if attempt < attempts - 1 and delay > 0:
+                await asyncio.sleep(delay)
+        return models
 
     @staticmethod
     def _extract_variants(entry: dict[str, Any]) -> list[str]:
@@ -176,12 +226,13 @@ class OpenCodeClient:
         *,
         permissions: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {}
+        target_dir = self._target_dir(directory)
+        body: dict[str, Any] = {"location": {"directory": str(target_dir)}}
         if title:
             body["title"] = title
         if permissions is not None:
             body["permissions"] = permissions
-        payload = await self._request("POST", "/api/session", directory=directory, json_body=body)
+        payload = await self._request("POST", "/api/session", directory=target_dir, json_body=body)
         data = self._unwrap_data(payload)
         if not isinstance(data, dict) or "id" not in data:
             raise OpenCodeHTTPError(502, f"Unexpected /api/session response: {payload!r}")
@@ -398,35 +449,36 @@ class OpenCodeClient:
 
     async def stream_events(self, directory: Path | None = None) -> AsyncIterator[dict[str, Any]]:
         """Yield parsed JSON event objects from OpenCode's SSE `/api/event` endpoint."""
-        await self.daemon.ensure_running(directory)
-        client = self._get_client()
-        url = f"{self.daemon.base_url}/api/event"
-        headers = {
-            "Authorization": self.daemon.credentials.auth_header(),
-            "Accept": "text/event-stream",
-        }
-        async with client.stream(
-            "GET",
-            url,
-            headers=headers,
-            timeout=httpx.Timeout(None, connect=5.0),
-        ) as resp:
-            if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise OpenCodeHTTPError(resp.status_code, "Failed to open event stream", body)
-            data_lines: list[str] = []
-            async for line in resp.aiter_lines():
-                if line == "":
-                    if data_lines:
-                        raw = "\n".join(data_lines)
-                        data_lines.clear()
-                        try:
-                            parsed = json.loads(raw)
-                            if isinstance(parsed, dict):
-                                yield parsed
-                        except json.JSONDecodeError:
-                            continue
-                elif line.startswith(":"):
-                    continue
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip())
+        target_dir = self._target_dir(directory)
+        async with self._pool.acquire(target_dir) as dm:
+            client = self._get_client()
+            url = f"{dm.base_url}/api/event"
+            headers = {
+                **self._location_headers(dm, target_dir),
+                "Accept": "text/event-stream",
+            }
+            async with client.stream(
+                "GET",
+                url,
+                headers=headers,
+                timeout=httpx.Timeout(None, connect=5.0),
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace")
+                    raise OpenCodeHTTPError(resp.status_code, "Failed to open event stream", body)
+                data_lines: list[str] = []
+                async for line in resp.aiter_lines():
+                    if line == "":
+                        if data_lines:
+                            raw = "\n".join(data_lines)
+                            data_lines.clear()
+                            try:
+                                parsed = json.loads(raw)
+                                if isinstance(parsed, dict):
+                                    yield parsed
+                            except json.JSONDecodeError:
+                                continue
+                    elif line.startswith(":"):
+                        continue
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())

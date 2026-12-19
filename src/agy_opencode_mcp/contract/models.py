@@ -196,6 +196,7 @@ class ServerControlResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     daemon: DaemonStatus
+    daemons: list[DaemonStatus] = Field(default_factory=list)
     aborted: bool | None = None
     message: str = ""
     delegator_enabled: bool = True

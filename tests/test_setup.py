@@ -184,6 +184,9 @@ def test_target_gitignore_update_is_scoped_and_idempotent(tmp_path: Path) -> Non
     setup.update_target_gitignore(repo)
     content = ignore_path.read_text(encoding="utf-8")
     assert content.startswith("# Existing\n")
+    # v0.4.0: setup no longer adds the legacy static `.opencode-serve.pid` entry.
+    assert ".opencode-serve.pid" not in setup.IGNORE_ENTRIES
+    assert ".opencode-serve.pid" not in content.splitlines()
     for entry in setup.IGNORE_ENTRIES:
         assert content.splitlines().count(entry) == 1
 

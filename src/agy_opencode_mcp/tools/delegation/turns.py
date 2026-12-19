@@ -178,10 +178,11 @@ class _TurnStream:
         on_progress: ProgressCallback | None,
         on_interaction: InteractionCallback | None,
         initial_since_ts: int | None,
+        daemon_handle: DaemonManager | None = None,
     ) -> None:
         self._runner = runner
         self._client = runner.client
-        self._daemon = runner.daemon
+        self._daemon = daemon_handle if daemon_handle is not None else runner.daemon
         self._session_id = session_id
         self._prompt_text = prompt_text
         self._model = model
@@ -447,7 +448,8 @@ class _TurnStream:
     async def _poll_session_state(self) -> bool:
         """Check daemon liveness, session error metadata, and turn messages as an SSE fallback."""
         assert self._clock is not None
-        if self._daemon.has_exited():
+        has_exited = getattr(self._daemon, "has_exited", None)
+        if callable(has_exited) and has_exited():
             self._guard.record_error("OpenCode daemon exited unexpectedly while turn was running.")
             return True
         if await self._session_reports_terminal_error():
@@ -649,7 +651,7 @@ class TurnRunner:
 
     def __init__(
         self,
-        daemon: DaemonManager,
+        daemon: Any,
         client: OpenCodeClient,
         *,
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -677,6 +679,7 @@ class TurnRunner:
         on_interaction: InteractionCallback | None = None,
         initial_since_ts: int | None = None,
         budget_wall_clock_s: float | None = None,
+        daemon_handle: DaemonManager | None = None,
     ) -> StreamOutcome:
         """Connect SSE, send a prompt when provided, handle interactions, and wait with poll fallback."""
         budget_s = float(wall_clock_s if budget_wall_clock_s is None else budget_wall_clock_s)
@@ -692,6 +695,7 @@ class TurnRunner:
             on_progress=on_progress,
             on_interaction=on_interaction,
             initial_since_ts=initial_since_ts,
+            daemon_handle=daemon_handle,
         ).run()
 
     async def fetch_session_records(
