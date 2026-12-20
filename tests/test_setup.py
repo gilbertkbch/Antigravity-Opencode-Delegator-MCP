@@ -119,6 +119,7 @@ def test_plugin_install_is_idempotent_and_backs_up_replacement(tmp_path: Path) -
     assert installed_manifest.is_file()
     assert (destination / "rules" / "AGENTS.md").is_file()
     assert (destination / "skills" / "opencode-delegator-off" / "SKILL.md").is_file()
+    assert (destination / "agents" / "opencode-worker.md").is_file()
     assert not (destination / "skills" / setup.PLUGIN_NAME).exists()
 
     result = setup.install_plugin(setup.PLUGIN_SOURCE, destination)

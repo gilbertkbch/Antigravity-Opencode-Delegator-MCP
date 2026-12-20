@@ -225,6 +225,7 @@ class OpenCodeClient:
         directory: Path | None = None,
         *,
         permissions: list[dict[str, str]] | None = None,
+        parent_id: str | None = None,
     ) -> dict[str, Any]:
         target_dir = self._target_dir(directory)
         body: dict[str, Any] = {"location": {"directory": str(target_dir)}}
@@ -232,6 +233,8 @@ class OpenCodeClient:
             body["title"] = title
         if permissions is not None:
             body["permissions"] = permissions
+        if parent_id:
+            body["parentID"] = parent_id
         payload = await self._request("POST", "/api/session", directory=target_dir, json_body=body)
         data = self._unwrap_data(payload)
         if not isinstance(data, dict) or "id" not in data:
@@ -447,38 +450,49 @@ class OpenCodeClient:
             verify_health=False,
         )
 
+    async def stream_events_for_handle(
+        self, dm: DaemonManager, directory: Path | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield parsed SSE events from `dm`'s `/api/event` stream without acquiring the pool.
+
+        Used by `SSEHub` subscribers, which already hold their own `acquire()`/`retain()` reference.
+        """
+        target_dir = self._target_dir(directory)
+        client = self._get_client()
+        url = f"{dm.base_url}/api/event"
+        headers = {
+            **self._location_headers(dm, target_dir),
+            "Accept": "text/event-stream",
+        }
+        async with client.stream(
+            "GET",
+            url,
+            headers=headers,
+            timeout=httpx.Timeout(None, connect=5.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")
+                raise OpenCodeHTTPError(resp.status_code, "Failed to open event stream", body)
+            data_lines: list[str] = []
+            async for line in resp.aiter_lines():
+                if line == "":
+                    if data_lines:
+                        raw = "\n".join(data_lines)
+                        data_lines.clear()
+                        try:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, dict):
+                                yield parsed
+                        except json.JSONDecodeError:
+                            continue
+                elif line.startswith(":"):
+                    continue
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+
     async def stream_events(self, directory: Path | None = None) -> AsyncIterator[dict[str, Any]]:
         """Yield parsed JSON event objects from OpenCode's SSE `/api/event` endpoint."""
         target_dir = self._target_dir(directory)
         async with self._pool.acquire(target_dir) as dm:
-            client = self._get_client()
-            url = f"{dm.base_url}/api/event"
-            headers = {
-                **self._location_headers(dm, target_dir),
-                "Accept": "text/event-stream",
-            }
-            async with client.stream(
-                "GET",
-                url,
-                headers=headers,
-                timeout=httpx.Timeout(None, connect=5.0),
-            ) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")
-                    raise OpenCodeHTTPError(resp.status_code, "Failed to open event stream", body)
-                data_lines: list[str] = []
-                async for line in resp.aiter_lines():
-                    if line == "":
-                        if data_lines:
-                            raw = "\n".join(data_lines)
-                            data_lines.clear()
-                            try:
-                                parsed = json.loads(raw)
-                                if isinstance(parsed, dict):
-                                    yield parsed
-                            except json.JSONDecodeError:
-                                continue
-                    elif line.startswith(":"):
-                        continue
-                    elif line.startswith("data:"):
-                        data_lines.append(line[5:].lstrip())
+            async for event in self.stream_events_for_handle(dm, directory=target_dir):
+                yield event

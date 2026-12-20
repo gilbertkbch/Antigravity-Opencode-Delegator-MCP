@@ -357,3 +357,68 @@ async def test_http_client_permission_form_and_session_permissions(tmp_path: Pat
     assert seen[4] == ("POST", "/api/session/ses_perm1/form/frm_1/reply", {"answer": {"confirm": True}})
     assert seen[5] == ("DELETE", "/api/session/ses_perm1/form/frm_1", None)
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_create_session_includes_parent_id_only_when_supplied(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/session" and request.method == "POST":
+            bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"data": {"id": "ses_child"}})
+        return httpx.Response(404, json={"message": "not found"})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    await client.create_session(title="no-parent", directory=tmp_path)
+    await client.create_session(title="with-parent", directory=tmp_path, parent_id="ses_parent")
+
+    assert "parentID" not in bodies[0]
+    assert bodies[1]["parentID"] == "ses_parent"
+    assert bodies[1]["location"] == {"directory": str(tmp_path.resolve())}
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_stream_events_for_handle_does_not_acquire_pool(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    ensure_calls: list[Path | None] = []
+
+    async def tracked_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
+        ensure_calls.append(directory)
+        return DaemonInfo("ready", 123, 55555, "127.0.0.1", str(tmp_path), 1.0, 0, "2.5.0")
+
+    mgr.ensure_running = tracked_ensure  # type: ignore[method-assign]
+    sse_body = (
+        'data: {"type":"server.connected","data":{}}\n\n'
+        'data: {"type":"session.idle","data":{"sessionID":"ses_1"}}\n\n'
+    ).encode("utf-8")
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        return httpx.Response(200, content=sse_body, headers={"Content-Type": "text/event-stream"})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    events = [evt async for evt in client.stream_events_for_handle(mgr, directory=tmp_path)]
+    assert [evt["type"] for evt in events] == ["server.connected", "session.idle"]
+    assert seen_paths == ["/api/event"]
+    assert ensure_calls == []
+    assert mgr.active_turns == 0
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_stream_events_for_handle_raises_typed_error_on_http_error(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"message": "daemon busy"})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    with pytest.raises(OpenCodeHTTPError) as exc_info:
+        async for _event in client.stream_events_for_handle(mgr, directory=tmp_path):
+            pass
+    assert exc_info.value.status_code == 503
+    await client.close()

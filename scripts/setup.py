@@ -272,6 +272,7 @@ def install_plugin(
             source / "plugin.json",
             source / "rules" / "AGENTS.md",
             source / "skills" / "opencode-delegator-off" / "SKILL.md",
+            source / "agents" / "opencode-worker.md",
         ),
         force=force,
         dry_run=dry_run,

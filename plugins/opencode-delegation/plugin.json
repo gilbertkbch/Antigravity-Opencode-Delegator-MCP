@@ -1,11 +1,12 @@
 {
   "name": "opencode-delegation",
   "displayName": "OpenCode Delegation",
-  "version": "0.3.0",
-  "description": "Companion plugin for agy-opencode-delegation-mcp teaching delegation discipline, minimal target_files scoping, and DeepSeek v4.1 Flash free-to-paid model fallback.",
+  "version": "0.4.0",
+  "description": "Companion plugin for agy-opencode-delegation-mcp teaching delegation discipline, minimal target_files scoping, DeepSeek v4.1 Flash free-to-paid model fallback, worktree isolation, and background swarm workers.",
   "suggestedPrompts": [
     "Delegate a scoped multi-file code change with independent test verification",
     "Run read-only codebase discovery in an isolated OpenCode session",
+    "Spawn parallel background workers in isolated worktrees and await their results",
     "List available OpenCode models or switch away from the free default model"
   ]
 }

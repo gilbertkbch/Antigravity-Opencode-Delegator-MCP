@@ -20,6 +20,7 @@ Do not call `opencode_server_control` with `action="enable"` when the delegation
 
 - **Delegate (`delegate_build`)**: multi-line edits, test-fix loops, mechanical refactors across files, creating script(s) or documentation(s) or tasks requiring iterative test runs.
 - **Delegate (`delegate_discover`)**: read-only architectural exploration, tracing call sites across modules, or auditing code before writing a build work order.
+- **Background swarm (`delegate_spawn`)**: parallel independent slices (separate files/lanes) that should run without blocking the main context. Spawn workers, track with `delegate_status`, wait with `delegate_await`, cancel with `delegate_abort`.
 - **Edit directly**: single-file surgical fixes or explicit user requests to edit inline.
 - To turn delegation back off, use the `opencode-delegator-off` skill (`/opencode-delegator-off`).
 
@@ -71,6 +72,20 @@ Do not call `opencode_server_control` with `action="enable"` when the delegation
   1. Present the prompt or form fields to the user using `ask_question` (or plain chat).
   2. Call `opencode_reply_interaction` with `session_id`, `interaction_kind` (`"permission"` or `"form"`), `request_id`, and `decision` (`"once"`/`"always"`/`"reject"`) or `answer` (or `cancel=True`).
   3. The server submits the reply, resumes streaming the paused turn, and finishes the original Scope Guard, verification, and archival pipeline.
+
+## Worktree Isolation (`isolation`)
+
+- `delegate_build` supports `isolation="auto"` (default: shared tree for a lone build, transparently upgrades to a per-lane Git worktree when another build is active), `isolation="worktree"` (always isolated lane, optional `base_ref`/`worktree_id`), and `isolation="shared"` (fails fast with `status: "lease_conflict"` on overlapping file leases).
+- Manage lanes with `opencode_worktree_control` (`list`, `diff`, `merge`, `cleanup`; merge strategies `merge`/`squash`/`cherry-pick`).
+
+## Background Swarm (`delegate_spawn` / `delegate_status` / `delegate_await` / `delegate_abort`)
+
+1. **`delegate_spawn`**: launches a background worker (`mode="build"` or `"discover"`, optional `name`, `parent_session_id`) and returns its `WorkerInfo` (`worker_id`, `state="queued"|"running"`, `isolation`, `worktree_id`, ...). Build workers default to `isolation="worktree"`; pass `isolation="auto"` or `"shared"` to opt out. Discover workers reject `isolation`, `base_ref`, and `worktree_id`. Excess spawns beyond `DELEGATION_MAX_CONCURRENT_WORKERS` (default `8`) queue in `state="queued"`.
+2. **`parent_session_id`**: when the parent session runs in the same working tree as the new worker, the server links it via OpenCode `parentID` (`parent_linked=true`); for cross-tree parents `parentID` is omitted (`parent_linked=false` with `parent_link_note`) because OpenCode relocates children to the parent's directory.
+3. **`delegate_status`**: non-blocking snapshot of all/filtered workers (`state`, `session_id`, `directory`, `latest_breadcrumb`, `elapsed_s`, `pending_interaction`, `result`).
+4. **`delegate_await`**: blocks until `mode="any"` or `mode="all"` (default) is satisfied, or `timeout_s` (default `600`) elapses, with ~30s progress heartbeats. Any worker entering `needs_input` satisfies the wait immediately in both modes.
+5. **`needs_input` for workers**: call `opencode_reply_interaction` with the worker session's `session_id`; `wait=false` (default) returns immediately after submitting the reply (`worker_state="running"`) and `wait=true` blocks until the worker finishes or pauses again. Paused workers keep their lease and daemon paused ref without blocking sibling workers.
+6. **`delegate_abort`**: cancels a worker, aborts its OpenCode session, and releases its lease/daemon references (`aborted=false` if already finished). Disabling the delegator (`opencode_server_control(action="disable")`) aborts all active/paused workers reversibly; re-enabling allows spawning again.
 
 ## Escalation & Cost Discipline
 

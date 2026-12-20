@@ -257,6 +257,10 @@ class DelegationService:
             broken_sse_poll_interval_s=self.DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
             budget_policy=budget_policy,
         )
+        # Local import avoids a module-level service <-> swarm import cycle.
+        from .swarm import WorkerManager
+
+        self.swarm = WorkerManager(self)
 
     @property
     def heartbeat_interval_s(self) -> float:
@@ -945,6 +949,7 @@ class DelegationService:
         message: str | None = None,
         cancel: bool = False,
         directory: str | None = None,
+        wait: bool = False,
         on_progress: ProgressCallback | None = None,
         on_interaction: InteractionCallback | None = None,
     ) -> tuple[dict[str, Any], bool]:
@@ -962,6 +967,22 @@ class DelegationService:
         )
         if validation_error is not None:
             return validation_error, True
+
+        worker = self.swarm.worker_for_session(cleaned_sid)
+        if worker is not None:
+            return await self._reply_worker_interaction(
+                worker,
+                session_id=cleaned_sid,
+                interaction_kind=interaction_kind,
+                request_id=cleaned_req,
+                decision=decision,
+                answer=answer,
+                message=message,
+                cancel=cancel,
+                wait=wait,
+                on_progress=on_progress,
+                on_interaction=on_interaction,
+            )
 
         async with self.locks.get(cleaned_sid):
             paused = self._paused_turns.pop(cleaned_sid, None)
@@ -1055,14 +1076,149 @@ class DelegationService:
             }
         return None
 
-    async def _resume_paused_turn(
+    async def _release_claimed_paused(self, paused: _PausedTurn) -> None:
+        """Release daemon paused ref + file lease for a claimed paused turn that will not resume."""
+        if paused.daemon_handle is not None:
+            self.daemon.release_paused(paused.daemon_handle)
+        if paused.lease_owner_id:
+            await self._release_lease(paused.order, paused.lease_owner_id)
+
+    async def _reply_worker_interaction(
+        self,
+        worker: Any,
+        *,
+        session_id: str,
+        interaction_kind: Literal["permission", "form"],
+        request_id: str,
+        decision: Literal["once", "always", "reject"] | None,
+        answer: dict[str, Any] | None,
+        message: str | None,
+        cancel: bool,
+        wait: bool,
+        on_progress: ProgressCallback | None,
+        on_interaction: InteractionCallback | None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Answer a paused background worker's interaction and resume it via `WorkerManager`.
+
+        Holds the per-session lock while claiming `worker.paused`, sending the reply, and starting
+        the resume task so concurrent replies and `delegate_abort()` cannot double-send a reply or
+        race on the paused turn's lease/ref-counts. Background workers never receive MCP
+        Elicitation callbacks (`on_interaction=None`) and only forward progress to the RPC caller
+        while `wait=True` is actively awaiting.
+        """
+        del on_interaction  # background workers must always pause to needs_input, never elicit
+        progress_active = {"value": bool(wait and on_progress is not None)}
+
+        async def guarded_progress(step: float, message_text: str) -> None:
+            if progress_active["value"] and on_progress is not None:
+                await on_progress(step, message_text)
+
+        def _failed(summary: str) -> tuple[dict[str, Any], bool]:
+            return {
+                "status": "failed",
+                "session_id": session_id,
+                "worker_id": worker.worker_id,
+                "summary": summary,
+            }, True
+
+        resume_task: asyncio.Task[None] | None = None
+        try:
+            async with self.locks.get(session_id):
+                paused = worker.paused
+                if worker.state != "needs_input" or paused is None or worker.cancel_requested:
+                    return _failed(
+                        f"Worker {worker.worker_id} is not waiting for input (state={worker.state})."
+                    )
+                # Claim the paused turn so a concurrent reply or abort cannot double-handle it.
+                worker.paused = None
+                worker.pending_interaction = None
+                try:
+                    await send_interaction_reply(
+                        self.client,
+                        session_id=session_id,
+                        interaction_kind=interaction_kind,
+                        request_id=request_id,
+                        directory=paused.order.repo_root,
+                        decision=decision,
+                        answer=answer,
+                        message=message,
+                        cancel=cancel,
+                    )
+                except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                    err_text = sanitize_text(str(exc), self.daemon.all_secret_values())
+                    if not worker.cancel_requested and worker.state == "needs_input":
+                        worker.paused = paused
+                        worker.pending_interaction = paused.pending_interaction
+                    else:
+                        await self._release_claimed_paused(paused)
+                    return _failed(err_text)
+
+                paused.guard.mark_interaction_resolved(interaction_kind, request_id)
+                if worker.cancel_requested or worker.state != "needs_input":
+                    await self._release_claimed_paused(paused)
+                    return _failed(
+                        f"Worker {worker.worker_id} is no longer waiting for input (state={worker.state})."
+                    )
+                worker.paused = paused
+                worker.pending_interaction = paused.pending_interaction
+                try:
+                    resume_task = self.swarm.resume_paused_worker(
+                        worker,
+                        on_progress=guarded_progress if wait else None,
+                        on_interaction=None,
+                    )
+                except ValidationError as exc:
+                    if not worker.cancel_requested and worker.state == "needs_input":
+                        worker.paused = paused
+                        worker.pending_interaction = paused.pending_interaction
+                    else:
+                        await self._release_claimed_paused(paused)
+                    return _failed(sanitize_text(str(exc), self.daemon.all_secret_values()))
+
+            if not wait:
+                return {
+                    "status": "replied",
+                    "session_id": session_id,
+                    "interaction_kind": interaction_kind,
+                    "request_id": request_id,
+                    "message": "Interaction reply submitted to OpenCode.",
+                    "worker_id": worker.worker_id,
+                    "worker_state": worker.state,
+                }, False
+
+            assert resume_task is not None
+            try:
+                await asyncio.shield(resume_task)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                # The resume task was cancelled by a concurrent abort; report its result below.
+            if worker.state == "needs_input" and worker.paused is not None:
+                result = self._needs_input_result(
+                    worker.paused.order, session_id, worker.paused.pending_interaction
+                )
+                return result.model_dump(), False
+            if worker.result is not None:
+                return worker.result.model_dump(), worker.result.status != "completed"
+            return _failed(f"Worker {worker.worker_id} ended in state {worker.state} without a result.")
+        finally:
+            progress_active["value"] = False
+
+    async def _run_resumed_turn_core(
         self,
         paused: _PausedTurn,
         *,
         session_id: str,
         on_progress: ProgressCallback | None,
         on_interaction: InteractionCallback | None,
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> tuple[_PausedTurn | None, DelegationResult | DiscoveryResult | None, bool]:
+        """Stream one resumed turn without touching `self._paused_turns`.
+
+        Returns `(next_paused, final_result, is_error)`. When the resumed turn pauses again,
+        `next_paused` is returned and the daemon paused reference is transferred to it; callers
+        decide where to store it (sync `_paused_turns` vs. a background worker record).
+        """
         try:
             stream = await self._turn_runner.run_streamed(
                 session_id=session_id,
@@ -1082,14 +1238,13 @@ class DelegationService:
                 if paused.daemon_handle is not None:
                     # Transfer the paused reference to the re-recorded paused turn.
                     self.daemon.retain_paused(paused.daemon_handle)
-                self._paused_turns[session_id] = replace(
+                next_paused = replace(
                     paused,
                     pending_interaction=stream.pending_interaction,
                     remaining_wall_clock_s=stream.remaining_wall_clock_s,
                     worker_elapsed_s=stream.worker_elapsed_s,
                 )
-                result = self._needs_input_result(paused.order, session_id, stream.pending_interaction)
-                return result.model_dump(), False
+                return next_paused, None, False
 
             turn = await self._build_turn_outcome(
                 session_id=session_id,
@@ -1104,13 +1259,43 @@ class DelegationService:
                 turn_started_at=paused.turn_started_at,
             )
             final_res, is_err = await self._finalize_order_turn(paused.order, turn)
-            return final_res.model_dump(), is_err
+            return None, final_res, is_err
         except (DaemonStartupError, OpenCodeHTTPError) as exc:
-            return {
-                "status": "failed",
-                "session_id": session_id,
-                "summary": self._format_transport_error(exc, paused.order.model),
-            }, True
+            summary = self._format_transport_error(exc, paused.order.model)
+            order = paused.order
+            if isinstance(order, ValidatedBuildOrder):
+                failure: DelegationResult | DiscoveryResult = _build_failure_result(
+                    session_id=session_id,
+                    verification=order.verification,
+                    summary=summary,
+                    order=order,
+                )
+            else:
+                failure = _discover_failure_result(session_id=session_id, summary=summary)
+            return None, failure, True
+
+    async def _resume_paused_turn(
+        self,
+        paused: _PausedTurn,
+        *,
+        session_id: str,
+        on_progress: ProgressCallback | None,
+        on_interaction: InteractionCallback | None,
+    ) -> tuple[dict[str, Any], bool]:
+        next_paused, final_res, is_err = await self._run_resumed_turn_core(
+            paused,
+            session_id=session_id,
+            on_progress=on_progress,
+            on_interaction=on_interaction,
+        )
+        if next_paused is not None:
+            self._paused_turns[session_id] = next_paused
+            result = self._needs_input_result(
+                paused.order, session_id, next_paused.pending_interaction
+            )
+            return result.model_dump(), False
+        assert final_res is not None
+        return final_res.model_dump(), is_err
 
     async def _execute_turn(
         self,
@@ -1128,6 +1313,8 @@ class DelegationService:
         permissions: list[dict[str, str]] | None = None,
         lease_owner_id: str | None = None,
         order: ValidatedOrder | None = None,
+        parent_id: str | None = None,
+        on_session_created: Callable[[str], None] | None = None,
     ) -> TurnOutcome:
         """Ensure the daemon, stream one turn, and capture scope/telemetry state."""
         dm = daemon_handle or await self.daemon.ensure_running(repo_root)
@@ -1137,8 +1324,12 @@ class DelegationService:
 
         active_session_id = session_id
         if active_session_id is None:
-            created = await self.client.create_session(title=title, directory=repo_root, permissions=permissions)
+            created = await self.client.create_session(
+                title=title, directory=repo_root, permissions=permissions, parent_id=parent_id
+            )
             active_session_id = str(created["id"])
+            if on_session_created is not None:
+                on_session_created(active_session_id)
 
         secrets = dm.credentials.secret_values()
         guard = TokenGuard(

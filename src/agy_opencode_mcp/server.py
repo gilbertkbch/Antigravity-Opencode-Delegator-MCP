@@ -27,6 +27,9 @@ from .contract.models import (
     ServerControlResult,
     TargetFiles,
     VerificationSpec,
+    WorkerAbortResult,
+    WorkerAwaitResult,
+    WorkerStatusResult,
     WorktreeControlResult,
 )
 from .contract.validate import IsolationMode, ValidationError
@@ -38,7 +41,9 @@ from .state import (
     state_file_signature,
 )
 from .stream.interactions import make_mcp_interaction_handler
+from .stream.sanitize import sanitize_text
 from .tools.delegation import DelegationService, ProgressCallback
+from .tools.delegation.swarm import WorkerManager
 from .util.git import GitError
 
 logger = logging.getLogger(__name__)
@@ -49,6 +54,10 @@ DELEGATION_TOOL_NAMES: tuple[str, ...] = (
     "opencode_list_models",
     "opencode_reply_interaction",
     "opencode_worktree_control",
+    "delegate_spawn",
+    "delegate_status",
+    "delegate_await",
+    "delegate_abort",
 )
 STATE_WATCH_INTERVAL_S = 0.1
 DRAIN_TIMEOUT_S = 30.0
@@ -77,7 +86,12 @@ SERVER_INSTRUCTIONS = (
     "the JSON result and `artifact_path` to the user. On `partial` (soft-deadline wrap-up), continue the report's "
     "unchecked items in a fresh session instead of resending the same order. "
     "Use `isolation='auto'` (default) so parallel builds automatically run in isolated per-lane Git worktrees; "
-    "manage lanes with `opencode_worktree_control` (`list`, `diff`, `merge`, `cleanup`)."
+    "manage lanes with `opencode_worktree_control` (`list`, `diff`, `merge`, `cleanup`). "
+    "For parallel in-session swarm work, call `delegate_spawn` (build workers default to `isolation='worktree'`), "
+    "track them with `delegate_status`, wait with `delegate_await` (default `mode='all'`; any worker entering "
+    "`needs_input` satisfies the wait immediately), answer paused workers with `opencode_reply_interaction` "
+    "(`wait=False` returns immediately, `wait=True` blocks until the resumed worker finishes or pauses again), "
+    "and cancel with `delegate_abort`."
 )
 
 
@@ -189,6 +203,7 @@ class AppState:
     daemon: DaemonPool
     client: OpenCodeClient
     service: DelegationService
+    workers: WorkerManager
 
 
 class _ToolToggleController:
@@ -202,6 +217,7 @@ class _ToolToggleController:
         control_spec: ToolSpec,
         sessions: _SessionRegistry,
         state_file: Path,
+        service: DelegationService | None = None,
     ) -> None:
         self._mcp = mcp
         self._daemon = daemon
@@ -209,6 +225,7 @@ class _ToolToggleController:
         self._control_spec = control_spec
         self._sessions = sessions
         self._state_file = state_file
+        self._service = service
         self._toggle_lock = asyncio.Lock()
         self._session_disabled = False
         self._toggle_generation = 0
@@ -226,6 +243,9 @@ class _ToolToggleController:
             self._mcp.add_tool(fn, **kwargs)
             fn, kwargs = self._specs["opencode_worktree_control"]
             self._mcp.add_tool(fn, **kwargs)
+            for name in ("delegate_spawn", "delegate_status", "delegate_await", "delegate_abort"):
+                fn, kwargs = self._specs[name]
+                self._mcp.add_tool(fn, **kwargs)
 
     async def sync_tools(self, enabled: bool) -> None:
         current = {tool.name for tool in await self._mcp.list_tools()}
@@ -259,11 +279,26 @@ class _ToolToggleController:
         return self._toggle_generation
 
     async def _drain_and_stop(self, generation: int) -> bool:
-        """Wait for in-flight turns without holding `_toggle_lock`, then stop the pool if still current.
+        """Abort swarm workers, wait for in-flight turns, then stop the pool if still current.
 
-        Keeping the lock free during the up-to-30s drain lets `abort` and `status` requests stay
-        responsive. If a newer enable/disable superseded this one, freshly used daemons are left alone.
+        Everything runs outside `_toggle_lock` (with generation re-checks before and after) so
+        `abort` and `status` requests stay responsive during the up-to-30s drain. Aborting workers
+        is reversible: `abort_all()` does not set the manager's `_shutting_down` flag, so a later
+        `enable` can spawn new workers again. If a newer enable/disable superseded this one,
+        freshly used daemons are left alone.
         """
+        async with self._toggle_lock:
+            if generation != self._toggle_generation:
+                return False
+        workers = getattr(self._service, "swarm", None) if self._service is not None else None
+        if workers is not None:
+            try:
+                await workers.abort_all(reason="delegator disabled")
+            except Exception:
+                logger.debug("Aborting swarm workers failed", exc_info=True)
+        async with self._toggle_lock:
+            if generation != self._toggle_generation:
+                return False
         try:
             idle = await self._daemon.wait_until_idle(timeout_s=DRAIN_TIMEOUT_S)
             if not idle:
@@ -414,10 +449,13 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
     daemon = DaemonPool(cfg)
     client = OpenCodeClient(daemon)
     service = DelegationService(cfg, daemon, client)
+    workers = service.swarm
     state_file = cfg.state_file
     initial_enabled = read_delegator_enabled(state_file)
     initial_state_signature = state_file_signature(state_file)
-    app_state = AppState(config=cfg, daemon=daemon, client=client, service=service)
+    app_state = AppState(
+        config=cfg, daemon=daemon, client=client, service=service, workers=workers
+    )
 
     sessions = _SessionRegistry()
 
@@ -496,6 +534,100 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         )
         return _tool_result(result.model_dump(), is_error=is_err)
 
+    async def delegate_spawn(
+        objective: str,
+        mode: Literal["build", "discover"] = "build",
+        target_files: TargetFiles | None = None,
+        verification: VerificationSpec | None = None,
+        invariants: list[str] | None = None,
+        read_only: list[str] | None = None,
+        session_id: str | None = None,
+        parent_session_id: str | None = None,
+        name: str | None = None,
+        model: ModelSpec | None = None,
+        limits: LimitsSpec | None = None,
+        directory: str | None = None,
+        isolation: IsolationMode | None = None,
+        base_ref: str | None = None,
+        worktree_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> CallToolResult:
+        capture_session(ctx)
+        try:
+            record = await workers.spawn(
+                objective=objective,
+                mode=mode,
+                target_files=target_files,
+                verification=verification,
+                invariants=invariants,
+                read_only=read_only,
+                session_id=session_id,
+                parent_session_id=parent_session_id,
+                name=name,
+                model=model,
+                limits=limits,
+                directory=directory,
+                isolation=isolation,
+                base_ref=base_ref,
+                worktree_id=worktree_id,
+            )
+            return _tool_result(workers.info(record).model_dump(), is_error=False)
+        except (ValidationError, DaemonStartupError, OpenCodeHTTPError, GitError) as exc:
+            return _tool_result(
+                {"error": sanitize_text(str(exc), daemon.all_secret_values())}, is_error=True
+            )
+
+    async def delegate_status(
+        worker_ids: list[str] | None = None,
+        mode: Literal["build", "discover"] | None = None,
+        directory: str | None = None,
+        ctx: Context | None = None,
+    ) -> CallToolResult:
+        capture_session(ctx)
+        try:
+            res: WorkerStatusResult = workers.status(
+                worker_ids=worker_ids, mode=mode, directory=directory
+            )
+            return _tool_result(res.model_dump(), is_error=False)
+        except (ValidationError, DaemonStartupError, OpenCodeHTTPError, GitError) as exc:
+            return _tool_result(
+                {"error": sanitize_text(str(exc), daemon.all_secret_values())}, is_error=True
+            )
+
+    async def delegate_await(
+        worker_ids: list[str],
+        mode: Literal["any", "all"] = "all",
+        timeout_s: float = 600.0,
+        ctx: Context | None = None,
+    ) -> CallToolResult:
+        capture_session(ctx)
+        try:
+            res: WorkerAwaitResult = await workers.await_workers(
+                worker_ids,
+                mode=mode,
+                timeout_s=timeout_s,
+                on_progress=_progress_callback(ctx),
+            )
+            return _tool_result(res.model_dump(), is_error=False)
+        except (ValidationError, DaemonStartupError, OpenCodeHTTPError, GitError) as exc:
+            return _tool_result(
+                {"error": sanitize_text(str(exc), daemon.all_secret_values())}, is_error=True
+            )
+
+    async def delegate_abort(
+        worker_id: str,
+        directory: str | None = None,
+        ctx: Context | None = None,
+    ) -> CallToolResult:
+        capture_session(ctx)
+        try:
+            res: WorkerAbortResult = await workers.abort(worker_id, directory=directory)
+            return _tool_result(res.model_dump(), is_error=False)
+        except (ValidationError, DaemonStartupError, OpenCodeHTTPError, GitError) as exc:
+            return _tool_result(
+                {"error": sanitize_text(str(exc), daemon.all_secret_values())}, is_error=True
+            )
+
     async def opencode_list_models(
         provider: str | None = None,
         directory: str | None = None,
@@ -538,6 +670,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         message: str | None = None,
         cancel: bool = False,
         directory: str | None = None,
+        wait: bool = False,
         ctx: Context | None = None,
     ) -> CallToolResult:
         capture_session(ctx)
@@ -550,6 +683,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             message=message,
             cancel=cancel,
             directory=directory,
+            wait=wait,
             on_progress=_progress_callback(ctx),
             on_interaction=make_mcp_interaction_handler(ctx),
         )
@@ -582,6 +716,10 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         opencode_list_models=opencode_list_models,
         opencode_reply_interaction=opencode_reply_interaction,
         opencode_worktree_control=opencode_worktree_control,
+        delegate_spawn=delegate_spawn,
+        delegate_status=delegate_status,
+        delegate_await=delegate_await,
+        delegate_abort=delegate_abort,
     )
     controller = _ToolToggleController(
         mcp,
@@ -590,6 +728,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         _server_control_spec(opencode_server_control),
         sessions,
         state_file,
+        service=service,
     )
     controller.register_initial_tools(enabled=initial_enabled)
 
@@ -625,11 +764,15 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
                 mcp._state_watcher_task = None
             if mcp._idle_evict_task is evict_task:
                 mcp._idle_evict_task = None
-            await client.close()
+            try:
+                await workers.shutdown(reason="server shutdown")
+            except Exception:
+                logger.debug("Swarm worker shutdown failed", exc_info=True)
             try:
                 await service.release_paused_turns()
             except Exception:
                 logger.debug("Paused-turn lease cleanup failed", exc_info=True)
+            await client.close()
             await daemon.stop_all()
             await daemon.remove_manifest()
 
@@ -644,6 +787,10 @@ def _delegation_tool_specs_from_callables(
     opencode_list_models: Callable[..., Any],
     opencode_reply_interaction: Callable[..., Any],
     opencode_worktree_control: Callable[..., Any] | None = None,
+    delegate_spawn: Callable[..., Any] | None = None,
+    delegate_status: Callable[..., Any] | None = None,
+    delegate_await: Callable[..., Any] | None = None,
+    delegate_abort: Callable[..., Any] | None = None,
 ) -> dict[str, ToolSpec]:
     """Build the exact metadata for the toggleable delegation tools."""
     specs: dict[str, ToolSpec] = {
@@ -706,7 +853,9 @@ def _delegation_tool_specs_from_callables(
                 "title": "Reply to OpenCode Interaction and Resume Turn",
                 "description": (
                     "Submit a user's reply (or cancellation) to a pending OpenCode permission or form interaction "
-                    "surfaced via `status: 'needs_input'`, then resume streaming, Scope Guard, verification, and archival."
+                    "surfaced via `status: 'needs_input'`, then resume streaming, Scope Guard, verification, and archival. "
+                    "Works for both synchronous turns and background swarm workers; set `wait=True` to block until "
+                    "the resumed worker finishes or pauses again."
                 ),
                 "annotations": ToolAnnotations(
                     read_only_hint=False,
@@ -734,6 +883,85 @@ def _delegation_tool_specs_from_callables(
                     destructive_hint=True,
                     idempotent_hint=False,
                     open_world_hint=False,
+                ),
+            },
+        )
+    if delegate_spawn is not None:
+        specs["delegate_spawn"] = (
+            delegate_spawn,
+            {
+                "name": "delegate_spawn",
+                "title": "Spawn Background OpenCode Worker",
+                "description": (
+                    "Launch a non-blocking background OpenCode worker (`mode='build'` or `'discover'`) and return "
+                    "its `worker_id` immediately. Build workers default to `isolation='worktree'` (pass "
+                    "`isolation='auto'` or `'shared'` to opt out); `isolation`, `base_ref`, and `worktree_id` are "
+                    "rejected for discover. Optional `parent_session_id` links the new session via OpenCode "
+                    "`parentID` only when the parent shares the worker's working tree; `name` labels the worker. "
+                    "Track it with `delegate_status`, wait with `delegate_await`, and stop it with `delegate_abort`."
+                ),
+                "annotations": ToolAnnotations(
+                    read_only_hint=False,
+                    destructive_hint=True,
+                    idempotent_hint=False,
+                    open_world_hint=True,
+                ),
+            },
+        )
+    if delegate_status is not None:
+        specs["delegate_status"] = (
+            delegate_status,
+            {
+                "name": "delegate_status",
+                "title": "Inspect Swarm Worker Status",
+                "description": (
+                    "Return a non-blocking snapshot of background workers (`state`, `session_id`, `directory`, "
+                    "`isolation`, `latest_breadcrumb`, `elapsed_s`, `pending_interaction`, `result`), optionally "
+                    "filtered by `worker_ids`, `mode`, or `directory`."
+                ),
+                "annotations": ToolAnnotations(
+                    read_only_hint=True,
+                    destructive_hint=False,
+                    idempotent_hint=True,
+                    open_world_hint=False,
+                ),
+            },
+        )
+    if delegate_await is not None:
+        specs["delegate_await"] = (
+            delegate_await,
+            {
+                "name": "delegate_await",
+                "title": "Await Swarm Workers",
+                "description": (
+                    "Block until the listed background workers satisfy `mode='any'` or `mode='all'` (default), or "
+                    "`timeout_s` (default 600s) elapses, emitting ~30s progress heartbeats. Any worker entering "
+                    "`needs_input` satisfies the wait immediately in both modes so you can answer via "
+                    "`opencode_reply_interaction`."
+                ),
+                "annotations": ToolAnnotations(
+                    read_only_hint=True,
+                    destructive_hint=False,
+                    idempotent_hint=True,
+                    open_world_hint=False,
+                ),
+            },
+        )
+    if delegate_abort is not None:
+        specs["delegate_abort"] = (
+            delegate_abort,
+            {
+                "name": "delegate_abort",
+                "title": "Abort Background OpenCode Worker",
+                "description": (
+                    "Cancel a background worker by `worker_id`, abort its OpenCode session, and release its file "
+                    "lease and daemon references. Safe to call on an already-finished worker (`aborted=false`)."
+                ),
+                "annotations": ToolAnnotations(
+                    read_only_hint=False,
+                    destructive_hint=True,
+                    idempotent_hint=True,
+                    open_world_hint=True,
                 ),
             },
         )

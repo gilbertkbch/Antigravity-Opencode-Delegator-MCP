@@ -236,3 +236,78 @@ class ServerControlResult(BaseModel):
     aborted: bool | None = None
     message: str = ""
     delegator_enabled: bool = True
+
+
+WorkerState = Literal[
+    "queued",
+    "running",
+    "needs_input",
+    "completed",
+    "failed",
+    "aborted",
+    "timeout",
+    "scope_violation",
+    "verification_failed",
+    "partial",
+    "lease_conflict",
+]
+
+
+class WorkerInfo(BaseModel):
+    """Snapshot of one background swarm worker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str
+    mode: Literal["build", "discover"]
+    state: WorkerState
+    objective: str
+    directory: str
+    session_id: str | None = None
+    parent_session_id: str | None = None
+    parent_linked: bool = False
+    parent_link_note: str | None = None
+    name: str | None = None
+    isolation: Literal["worktree", "shared"] | None = None
+    worktree_id: str | None = None
+    worktree_path: str | None = None
+    branch_name: str | None = None
+    latest_breadcrumb: str = ""
+    elapsed_s: float = Field(default=0.0, ge=0.0)
+    created_at: float = 0.0
+    started_at: float | None = None
+    finished_at: float | None = None
+    pending_interaction: PendingInteraction | None = None
+    result: DelegationResult | DiscoveryResult | None = None
+
+
+class WorkerStatusResult(BaseModel):
+    """Structured output for `delegate_status`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workers: list[WorkerInfo] = Field(default_factory=list)
+    active_count: int = Field(default=0, ge=0)
+    max_concurrent_workers: int = Field(default=1, ge=1)
+
+
+class WorkerAwaitResult(BaseModel):
+    """Structured output for `delegate_await`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["any", "all"]
+    satisfied: bool
+    timed_out: bool
+    workers: list[WorkerInfo] = Field(default_factory=list)
+
+
+class WorkerAbortResult(BaseModel):
+    """Structured output for `delegate_abort`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    worker_id: str
+    aborted: bool
+    state: str
+    message: str = ""

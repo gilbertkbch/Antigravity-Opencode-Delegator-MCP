@@ -77,6 +77,10 @@ def _extract_session_id(event: dict[str, Any]) -> str | None:
     return None
 
 
+# Public alias used by `SSEHub` for strict per-session routing.
+extract_event_session_id = _extract_session_id
+
+
 def _format_tool_breadcrumb(tool_name: str, args: dict[str, Any] | None) -> str:
     target = ""
     if isinstance(args, dict):
@@ -297,8 +301,10 @@ class TokenGuard:
         on_progress: ProgressCallback | None = None,
     ) -> None:
         """Inspect one parsed SSE event in real time, suppressing bulk tool dumps."""
-        evt_session = _extract_session_id(event)
-        if evt_session is not None and evt_session != self.session_id:
+        evt_session = extract_event_session_id(event)
+        # Strict session routing (v0.4.0): session-less events are handled centrally by SSEHub
+        # and must never mutate a turn's guard.
+        if evt_session != self.session_id:
             return
 
         self._last_event_at = time.monotonic()

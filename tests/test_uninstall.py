@@ -203,6 +203,8 @@ def test_uninstall_plugin_removes_directory_and_is_idempotent(tmp_path: Path) ->
     destination.mkdir(parents=True)
     (destination / "plugin.json").write_text("{}", encoding="utf-8")
     (destination / "skills").mkdir()
+    (destination / "agents").mkdir()
+    (destination / "agents" / "opencode-worker.md").write_text("# worker", encoding="utf-8")
 
     result = uninstall.uninstall_plugin(destination)
     assert "Removed companion plugin" in result

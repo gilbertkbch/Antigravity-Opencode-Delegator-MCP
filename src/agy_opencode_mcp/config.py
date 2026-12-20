@@ -67,6 +67,7 @@ class ServerConfig:
     runtime_dir: Path = field(default_factory=default_runtime_dir)
     max_daemons: int = 8
     daemon_idle_ttl_s: int = 1800
+    max_concurrent_workers: int = 8
 
     @classmethod
     def from_env(cls, default_directory: Path | None = None) -> "ServerConfig":
@@ -87,6 +88,7 @@ class ServerConfig:
         runtime_dir = Path(runtime_raw).expanduser() if runtime_raw else default_runtime_dir()
         max_daemons = max(1, _env_number("DELEGATION_MAX_DAEMONS", 8, int))
         daemon_idle_ttl_s = _env_number("DELEGATION_DAEMON_IDLE_TTL_S", 1800, int)
+        max_concurrent_workers = max(1, _env_number("DELEGATION_MAX_CONCURRENT_WORKERS", 8, int))
         return cls(
             opencode_bin=_env_value("OPENCODE_BIN"),
             opencode_port=_env_number("OPENCODE_PORT", 0, int),
@@ -109,6 +111,7 @@ class ServerConfig:
             runtime_dir=runtime_dir,
             max_daemons=max_daemons,
             daemon_idle_ttl_s=daemon_idle_ttl_s,
+            max_concurrent_workers=max_concurrent_workers,
         )
 
     @property

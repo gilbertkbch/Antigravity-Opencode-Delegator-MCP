@@ -117,6 +117,11 @@ class DaemonManager:
         self._spawn_fn = spawn_fn or subprocess.Popen
         self._canonical_root = Path(canonical_root or config.default_directory).expanduser().resolve()
         self._on_state_change = on_state_change
+        if sse_hub is None:
+            # Local import avoids a module-level daemon <-> stream import cycle.
+            from ..stream.hub import SSEHub
+
+            sse_hub = SSEHub()
         self.sse_hub = sse_hub
 
         self._lock = asyncio.Lock()
@@ -426,6 +431,12 @@ class DaemonManager:
             return False
 
     async def _stop_locked(self) -> None:
+        # Close the shared SSE hub before clearing credentials/terminating so subscribers get a
+        # disconnect sentinel and the event socket never outlives the daemon.
+        hub = self.sse_hub
+        if hub is not None and callable(getattr(hub, "close", None)):
+            with contextlib.suppress(Exception):
+                await hub.close()
         stderr_task, self._stderr_task = self._stderr_task, None
         stdout_task, self._stdout_task = self._stdout_task, None
         for task in (stderr_task, stdout_task):

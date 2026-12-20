@@ -167,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 chmod +x setup.sh && ./setup.sh
 ```
 
-The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/config/mcp_config.json`, installs the companion plugin to `~/.gemini/config/plugins/opencode-delegation/` (`plugin.json`, `rules/AGENTS.md`, and the `opencode-delegator-off` skill), and installs the standalone [`opencode-delegation` skill](skills/opencode-delegation/SKILL.md) to `~/.gemini/config/skills/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries, and `--dry-run` reports planned changes without writing files. Hidden path overrides (`--config-path`, `--plugin-dir`, `--skill-dir`) are available for isolated installs and tests.
+The installer verifies Git and Python 3.11+, creates `.venv`, installs the package, registers the MCP server in `~/.gemini/config/mcp_config.json`, installs the companion plugin to `~/.gemini/config/plugins/opencode-delegation/` (`plugin.json`, `rules/AGENTS.md`, the `opencode-delegator-off` skill, and the `agents/opencode-worker.md` subagent definition), and installs the standalone [`opencode-delegation` skill](skills/opencode-delegation/SKILL.md) to `~/.gemini/config/skills/opencode-delegation/`. Requires `--force` (with automatic backup) to overwrite conflicting entries, and `--dry-run` reports planned changes without writing files. Hidden path overrides (`--config-path`, `--plugin-dir`, `--skill-dir`) are available for isolated installs and tests.
 
 Options:
 - `--dry-run`: preview planned changes without writing files.
@@ -217,13 +217,25 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 
 | Tool | Purpose |
 |---|---|
-| `delegate_build` | Execute a scoped mutating work order (`objective`, `target_files`, `verification`, optional `session_id`). |
-| `delegate_discover` | Run isolated, read-only codebase exploration (enforces zero working-tree mutations). |
+| `delegate_build` | Execute a scoped mutating work order (`objective`, `target_files`, `verification`, optional `session_id`, `isolation` = `auto`/`worktree`/`shared`, `base_ref`, `worktree_id`). |
+| `delegate_discover` | Run isolated, read-only codebase exploration (permission-enforced, asserts zero working-tree mutations). |
 | `opencode_list_models` | List available OpenCode models and providers. |
-| `opencode_server_control` | Check daemon `status`, force `restart`, or `abort` a running `session_id`, or toggle delegation tools with `enable` / `disable` (persisting the state file). |
-| `opencode_reply_interaction` | Submit a user's reply (or cancellation) to a pending OpenCode `permission` or `form` interaction surfaced via `status: "needs_input"` and resume the paused turn. |
+| `opencode_server_control` | Check daemon `status` (targeted `daemon` + all pooled `daemons`), force `restart`, `abort` a running `session_id`, or toggle delegation tools with `enable` / `disable` (`scope="session"` default or `"global"`). |
+| `opencode_reply_interaction` | Submit a user's reply (or cancellation) to a pending OpenCode `permission` or `form` interaction surfaced via `status: "needs_input"` and resume the paused turn (synchronous turns or background workers; `wait=False` default, `wait=True` blocks until the worker finishes or pauses again). |
+| `opencode_worktree_control` | `list`, `diff`, `merge` (`strategy="merge"\|"squash"\|"cherry-pick"`), or `cleanup` managed per-lane Git worktrees under `<git-common-dir>/agy-opencode-worktrees/`. |
+| `delegate_spawn` | Launch a non-blocking background worker (`mode="build"\|"discover"`, build defaults to `isolation="worktree"`, optional `name`/`parent_session_id`) and return its `worker_id` immediately. |
+| `delegate_status` | Non-blocking snapshot of swarm workers (`state`, `session_id`, `directory`, `isolation`, `latest_breadcrumb`, `elapsed_s`, `pending_interaction`, `result`). |
+| `delegate_await` | Block until `mode="any"` or `mode="all"` (default) workers finish or any worker hits `needs_input` (~30s progress heartbeats, `timeout_s=600` default). |
+| `delegate_abort` | Cancel a background worker by `worker_id`, abort its OpenCode session, and release its lease/daemon references. |
 
 > **Targeting & model defaults:** Pass `directory` (absolute git repo root) whenever the target repo differs from the server's working directory. Omitting `model` defaults to `opencode/deepseek-v4.1-flash-free`; omitting `model.variant` (or passing `default`) defaults to `high` reasoning if advertised.
+
+### Background Swarm & Shared SSE Hub (`v0.4.0`)
+
+- Each `DaemonManager` owns one `SSEHub` that multiplexes a single `GET /api/event` stream across all sessions/turns for that repo, routing events strictly by `sessionID` (session-less events are handled centrally and never cross-contaminate guards). Hub subscribers do not open extra SSE sockets or increment `active_turns`. `SSEHub.connected_event` lets 2nd+ subscribers connect immediately, and turn streams consume the hub through `hub.subscription(...)` so unsubscribing (and idle hub shutdown) runs deterministically when a turn finishes.
+- `delegate_spawn` runs workers concurrently up to `DELEGATION_MAX_CONCURRENT_WORKERS` (default `8`); extra workers queue in `state="queued"`. Paused (`needs_input`) workers keep their file lease and daemon paused reference without blocking sibling workers.
+- `parent_session_id` maps to OpenCode `parentID` only when the parent shares the worker's working tree; cross-tree parents are omitted with a `parent_link_note` because OpenCode relocates children to the parent's directory.
+- Disabling delegation aborts all active/paused workers (`abort_all`) before draining and stopping daemons; re-enabling allows spawning again. Full shutdown (`shutdown`) runs only on MCP lifespan teardown.
 
 ---
 
@@ -249,6 +261,9 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `DELEGATION_WORKER_SHELL` | `auto` | Shell dialect guidance in worker prompts (`auto` detects PowerShell 5.1 on Windows vs POSIX, or force `powershell`/`posix`). |
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
 | `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
+| `DELEGATION_MAX_DAEMONS` | `8` | Maximum pooled `opencode serve` processes (one per canonical repo root); idle daemons are evicted when capacity is reached. |
+| `DELEGATION_DAEMON_IDLE_TTL_S` | `1800` | Idle seconds before an unreferenced pooled daemon is evicted (`0` disables TTL eviction). |
+| `DELEGATION_MAX_CONCURRENT_WORKERS` | `8` | Maximum background swarm workers running at once; excess `delegate_spawn` calls queue in `state="queued"`. |
 
 ---
 

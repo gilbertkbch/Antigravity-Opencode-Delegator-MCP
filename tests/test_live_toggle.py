@@ -40,6 +40,10 @@ DELEGATION_TOOLS = {
     "opencode_list_models",
     "opencode_reply_interaction",
     "opencode_worktree_control",
+    "delegate_spawn",
+    "delegate_status",
+    "delegate_await",
+    "delegate_abort",
 }
 
 EXPECTED_TOOL_META: dict[str, dict[str, Any]] = {
@@ -72,7 +76,9 @@ EXPECTED_TOOL_META: dict[str, dict[str, Any]] = {
         "title": "Reply to OpenCode Interaction and Resume Turn",
         "description": (
             "Submit a user's reply (or cancellation) to a pending OpenCode permission or form interaction "
-            "surfaced via `status: 'needs_input'`, then resume streaming, Scope Guard, verification, and archival."
+            "surfaced via `status: 'needs_input'`, then resume streaming, Scope Guard, verification, and archival. "
+            "Works for both synchronous turns and background swarm workers; set `wait=True` to block until "
+            "the resumed worker finishes or pauses again."
         ),
         "annotations": (False, True, False, True),
     },
@@ -85,6 +91,45 @@ EXPECTED_TOOL_META: dict[str, dict[str, Any]] = {
             "or 'cleanup' a lane and its `agy-oc/<lane_id>` branch (`force=True` for dirty or unmerged lanes)."
         ),
         "annotations": (False, True, False, False),
+    },
+    "delegate_spawn": {
+        "title": "Spawn Background OpenCode Worker",
+        "description": (
+            "Launch a non-blocking background OpenCode worker (`mode='build'` or `'discover'`) and return "
+            "its `worker_id` immediately. Build workers default to `isolation='worktree'` (pass "
+            "`isolation='auto'` or `'shared'` to opt out); `isolation`, `base_ref`, and `worktree_id` are "
+            "rejected for discover. Optional `parent_session_id` links the new session via OpenCode "
+            "`parentID` only when the parent shares the worker's working tree; `name` labels the worker. "
+            "Track it with `delegate_status`, wait with `delegate_await`, and stop it with `delegate_abort`."
+        ),
+        "annotations": (False, True, False, True),
+    },
+    "delegate_status": {
+        "title": "Inspect Swarm Worker Status",
+        "description": (
+            "Return a non-blocking snapshot of background workers (`state`, `session_id`, `directory`, "
+            "`isolation`, `latest_breadcrumb`, `elapsed_s`, `pending_interaction`, `result`), optionally "
+            "filtered by `worker_ids`, `mode`, or `directory`."
+        ),
+        "annotations": (True, False, True, False),
+    },
+    "delegate_await": {
+        "title": "Await Swarm Workers",
+        "description": (
+            "Block until the listed background workers satisfy `mode='any'` or `mode='all'` (default), or "
+            "`timeout_s` (default 600s) elapses, emitting ~30s progress heartbeats. Any worker entering "
+            "`needs_input` satisfies the wait immediately in both modes so you can answer via "
+            "`opencode_reply_interaction`."
+        ),
+        "annotations": (True, False, True, False),
+    },
+    "delegate_abort": {
+        "title": "Abort Background OpenCode Worker",
+        "description": (
+            "Cancel a background worker by `worker_id`, abort its OpenCode session, and release its file "
+            "lease and daemon references. Safe to call on an already-finished worker (`aborted=false`)."
+        ),
+        "annotations": (False, True, True, True),
     },
 }
 
@@ -170,6 +215,10 @@ async def test_create_server_defaults_enabled_and_has_expected_tool_order(tmp_pa
         "opencode_server_control",
         "opencode_reply_interaction",
         "opencode_worktree_control",
+        "delegate_spawn",
+        "delegate_status",
+        "delegate_await",
+        "delegate_abort",
     ]
 
 

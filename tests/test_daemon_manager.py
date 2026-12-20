@@ -271,3 +271,16 @@ async def test_live_opencode_serve_smoke(tmp_path: Path) -> None:
         await client.close()
         await mgr.stop()
         assert not cfg.pid_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_daemon_manager_stop_closes_default_sse_hub(tmp_path: Path) -> None:
+    cfg = ServerConfig.from_env(tmp_path)
+    mgr = DaemonManager(cfg)
+    hub = mgr.sse_hub
+    assert hub is not None
+    assert hub.subscriber_count == 0
+    assert not hub.closed
+    await mgr.stop()
+    assert hub.closed
+    assert not hub.running

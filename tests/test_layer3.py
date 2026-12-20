@@ -405,3 +405,29 @@ async def test_archiver_renders_optional_session_total_token_usage(tmp_path: Pat
         messages=messages,
     )
     assert "Session total token usage" not in (tmp_path / plain_rel).read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_token_guard_strictly_rejects_sessionless_and_foreign_events() -> None:
+    from agy_opencode_mcp.stream.token_guard import extract_event_session_id
+
+    assert extract_event_session_id({"type": "server.connected", "data": {}}) is None
+    assert extract_event_session_id({"type": "session.idle", "data": {"sessionID": "ses_1"}}) == "ses_1"
+    assert (
+        extract_event_session_id(
+            {"type": "message.part.updated", "data": {"part": {"sessionID": "ses_2"}}}
+        )
+        == "ses_2"
+    )
+
+    guard = TokenGuard(session_id="ses_1", max_output_chars=200)
+    await guard.feed_event({"type": "session.idle", "data": {}})
+    await guard.feed_event(
+        {"type": "message.part.updated", "data": {"part": {"type": "text"}, "delta": "SESSIONLESS"}}
+    )
+    await guard.feed_event({"type": "session.idle", "data": {"sessionID": "ses_other"}})
+    assert not guard.is_idle
+    assert "SESSIONLESS" not in guard.build_summary(artifact_path="x").summary
+
+    await guard.feed_event({"type": "session.idle", "data": {"sessionID": "ses_1"}})
+    assert guard.is_idle

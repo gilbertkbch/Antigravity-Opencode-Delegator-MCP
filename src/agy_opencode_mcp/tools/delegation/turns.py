@@ -12,6 +12,7 @@ from typing import Any, Literal
 from ...contract.models import ModelSpec, PendingInteraction
 from ...daemon.http_client import OpenCodeClient, OpenCodeHTTPError
 from ...daemon.manager import DaemonManager
+from ...stream.hub import HUB_DISCONNECTED_EVENT
 from ...stream.interactions import (
     InteractionCallback,
     parse_form_interaction,
@@ -206,6 +207,32 @@ class _TurnStream:
         self._prompt_checked = True
         self._wrapup_prompt = False
         self._clock: _TurnClock | None = None
+        self._hub = self._resolve_hub()
+        self._use_hub = self._hub is not None
+
+    def _resolve_hub(self) -> Any | None:
+        """Return the shared `SSEHub` when the real handle-based client can use it.
+
+        Tests and transports that inject `httpx` transports or override/instance-patch
+        `client.stream_events` keep the legacy per-turn SSE path verbatim.
+        """
+        hub = getattr(self._daemon, "sse_hub", None)
+        if hub is None:
+            return None
+        if not callable(getattr(hub, "subscribe", None)):
+            return None
+        if not callable(getattr(hub, "subscription", None)):
+            return None
+        client = self._client
+        if not isinstance(client, OpenCodeClient):
+            return None
+        if client._transport is not None:
+            return None
+        if "stream_events" in vars(client):
+            return None
+        if type(client).stream_events is not OpenCodeClient.stream_events:
+            return None
+        return hub
 
     async def run(self) -> StreamOutcome:
         self._sse_task = self._start_sse()
@@ -572,7 +599,43 @@ class _TurnStream:
         self._wrapup_prompt = True
 
     def _start_sse(self) -> asyncio.Task[None]:
+        if self._use_hub:
+            return asyncio.create_task(self._consume_hub_events())
         return asyncio.create_task(self._consume_sse())
+
+    async def _consume_hub_events(self) -> None:
+        hub = self._hub
+        assert hub is not None
+        daemon = self._daemon
+        directory = getattr(daemon, "canonical_root", None) or self._repo_root
+        stream_factory = lambda: self._client.stream_events_for_handle(daemon, directory=directory)
+        try:
+            async with hub.subscription(self._session_id, stream_factory=stream_factory) as events:
+                async for event in events:
+                    evt_type = event.get("type")
+                    if evt_type == HUB_DISCONNECTED_EVENT:
+                        # Enter the fast poll fallback while the hub reconnects; keep the
+                        # subscription alive so events resume automatically after reconnect.
+                        self._connected.set()
+                        self._sse_ended.set()
+                        continue
+                    if evt_type == "server.connected":
+                        self._sse_ended.clear()
+                        self._connected.set()
+                        continue
+                    self._sse_ended.clear()
+                    self._connected.set()
+                    await self._guard.feed_event(event, on_progress=self._on_progress)
+                    if self._guard.is_idle:
+                        self._stream_done.set()
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Poll fallback below handles completion if the hub is unavailable.
+            self._connected.set()
+        finally:
+            self._sse_ended.set()
 
     async def _consume_sse(self) -> None:
         try:
@@ -594,6 +657,14 @@ class _TurnStream:
             self._sse_ended.set()
 
     async def _await_sse_connected(self) -> None:
+        hub = self._hub
+        if hub is not None:
+            connected_event = getattr(hub, "connected_event", None)
+            if connected_event is not None:
+                # Hub already connected: 2nd+ subscribers return immediately instead of stalling 1s.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(connected_event.wait(), timeout=1.0)
+                return
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._connected.wait(), timeout=1.0)
 
