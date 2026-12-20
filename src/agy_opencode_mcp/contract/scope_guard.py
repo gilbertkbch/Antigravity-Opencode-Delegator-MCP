@@ -21,12 +21,22 @@ class ScopeCheckOutcome:
 
 def evaluate_scope(
     *,
-    pre_snapshot: set[str],
-    post_snapshot: set[str],
+    pre_snapshot: dict[str, str],
+    post_snapshot: dict[str, str],
     authorized_paths: set[str] | list[str],
+    ignored_sibling_paths: set[str] | list[str] = (),
 ) -> ScopeCheckOutcome:
-    """Compute newly changed files (`post - pre`) and flag any outside `authorized_paths`."""
+    """Diff content-hash snapshots and flag any changed path outside `authorized_paths`.
+
+    A path counts as changed only when its content hash differs between the pre- and
+    post-turn snapshots (pre-dirty files whose bytes did not change are ignored, edits to
+    pre-dirty files are caught). Paths in `ignored_sibling_paths` (files leased by concurrent
+    sibling builds in the shared tree) are excluded from both `files_changed` and `violations`.
+    """
     auth = {normalize_rel_path(p) for p in authorized_paths}
-    changed = sorted(post_snapshot - pre_snapshot)
-    violations = sorted(p for p in changed if p not in auth)
+    ignored = {normalize_rel_path(p) for p in ignored_sibling_paths if p and p.strip()}
+    keys = set(pre_snapshot) | set(post_snapshot)
+    changed_all = sorted(path for path in keys if pre_snapshot.get(path) != post_snapshot.get(path))
+    changed = [path for path in changed_all if path not in ignored]
+    violations = sorted(path for path in changed if path not in auth)
     return ScopeCheckOutcome(files_changed=changed, violations=violations)

@@ -19,6 +19,7 @@ from ...contract.validate import ValidatedBuildOrder, ValidatedDiscoverOrder
 from ...session.archiver import archive_discovery_turn, archive_session_turn
 from ...stream.sanitize import sanitize_text
 from ...stream.token_guard import StreamedTurnCapture, TokenGuard, cap_text
+from ...util.git import GitError, verify_lock_path, worktree_diff_stat
 from ...verify.runner import run_verification
 
 FRESH_SESSION_CONTEXT_TOKENS = 250_000
@@ -50,6 +51,7 @@ BuildStatus = Literal[
     "aborted",
     "needs_input",
     "partial",
+    "lease_conflict",
 ]
 DiscoverStatus = Literal[
     "completed",
@@ -80,6 +82,7 @@ class TurnOutcome:
     worker_elapsed_s: float = 0.0
     wrapped_up: bool = False
     wrapup_at_s: float | None = None
+    turn_started_at: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,14 +302,23 @@ async def finalize_build_turn(
         ver_result = VerificationResult(command=order.verification.command, skipped=True)
     else:
         verify_started_at = time.monotonic()
+        verify_lock = verify_lock_path(order.common_dir, order.repo_root, order.canonical_root)
         ver_result = await run_verification(
             order.repo_root,
             order.verification.command,
             timeout_s=order.verification.timeout_s,
             max_output_chars=order.limits.max_output_chars,
+            lock_path=verify_lock,
         )
         verification_elapsed_s = time.monotonic() - verify_started_at
         status = _resolve_verification_status(ver_result, wrapped_up=turn.wrapped_up)
+
+    diff_stat: str | None = None
+    if order.isolation == "worktree":
+        try:
+            diff_stat = await worktree_diff_stat(order.repo_root, base_ref=order.base_ref)
+        except GitError:
+            diff_stat = None
 
     ver_result = ver_result.model_copy(
         update={"output_tail": sanitize_text(ver_result.output_tail, turn.secrets)}
@@ -355,6 +367,11 @@ async def finalize_build_turn(
         telemetry=report.telemetry,
         summary=combined_summary,
         artifact_path=artifact_path,
+        isolation=order.isolation,
+        worktree_path=str(order.worktree_path) if order.worktree_path is not None else None,
+        branch_name=order.branch_name,
+        base_ref=order.base_ref if order.isolation == "worktree" else None,
+        diff_stat=diff_stat,
     )
     return result, (status != "completed")
 

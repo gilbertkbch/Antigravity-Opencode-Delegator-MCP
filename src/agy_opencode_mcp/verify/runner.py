@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from ..contract.models import VerificationResult
+from ..util.locks import CrossProcessFileLock, FileLockTimeoutError
 
 
 def _run_verification_sync(repo_root: Path, command: str, timeout_s: int, max_output_chars: int) -> VerificationResult:
@@ -54,6 +55,28 @@ async def run_verification(
     *,
     timeout_s: int = 300,
     max_output_chars: int = 5000,
+    lock_path: Path | None = None,
 ) -> VerificationResult:
-    """Execute `command` non-interactively in `repo_root` and tail-truncate output."""
-    return await asyncio.to_thread(_run_verification_sync, repo_root, command, timeout_s, max_output_chars)
+    """Execute `command` non-interactively in `repo_root` and tail-truncate output.
+
+    When `lock_path` is supplied (shared-tree mode), a cross-process verification mutex is
+    acquired first so concurrent sibling builds do not run verification commands simultaneously
+    against the same working tree.
+    """
+    if lock_path is None:
+        return await asyncio.to_thread(_run_verification_sync, repo_root, command, timeout_s, max_output_chars)
+
+    lock = CrossProcessFileLock(lock_path)
+    try:
+        await lock.acquire(timeout_s=float(timeout_s))
+    except FileLockTimeoutError:
+        return VerificationResult(
+            command=command,
+            exit_code=124,
+            output_tail=f"[verification lock timed out after {timeout_s}s]",
+            skipped=False,
+        )
+    try:
+        return await asyncio.to_thread(_run_verification_sync, repo_root, command, timeout_s, max_output_chars)
+    finally:
+        await lock.release()

@@ -39,6 +39,7 @@ DELEGATION_TOOLS = {
     "delegate_discover",
     "opencode_list_models",
     "opencode_reply_interaction",
+    "opencode_worktree_control",
 }
 
 EXPECTED_TOOL_META: dict[str, dict[str, Any]] = {
@@ -47,7 +48,10 @@ EXPECTED_TOOL_META: dict[str, dict[str, Any]] = {
         "description": (
             "Execute a scoped work order in a persistent OpenCode session with pre/post git Scope Guard, "
             "live streaming Token Guard, independent verification, and automatic markdown archival. "
-            "Pass `session_id` to continue an existing OpenCode session (scope is re-authorized every turn)."
+            "Pass `session_id` to continue an existing OpenCode session (scope is re-authorized every turn). "
+            "`isolation='auto'` (default) uses the shared tree for a lone build and transparently upgrades "
+            "to an isolated per-lane Git worktree when another build is active; `isolation='shared'` fails "
+            "fast with `status='lease_conflict'` on overlapping file leases."
         ),
         "annotations": (False, True, False, True),
     },
@@ -71,6 +75,16 @@ EXPECTED_TOOL_META: dict[str, dict[str, Any]] = {
             "surfaced via `status: 'needs_input'`, then resume streaming, Scope Guard, verification, and archival."
         ),
         "annotations": (False, True, False, True),
+    },
+    "opencode_worktree_control": {
+        "title": "Manage OpenCode Worktree Lanes",
+        "description": (
+            "Inspect and integrate per-lane Git worktrees created for isolated parallel builds: "
+            "'list' managed lanes, 'diff' a lane against the main HEAD, 'merge' a lane "
+            "(`strategy='merge'|'squash'|'cherry-pick'`; dirty lane edits are auto-committed first), "
+            "or 'cleanup' a lane and its `agy-oc/<lane_id>` branch (`force=True` for dirty or unmerged lanes)."
+        ),
+        "annotations": (False, True, False, False),
     },
 }
 
@@ -155,6 +169,7 @@ async def test_create_server_defaults_enabled_and_has_expected_tool_order(tmp_pa
         "opencode_list_models",
         "opencode_server_control",
         "opencode_reply_interaction",
+        "opencode_worktree_control",
     ]
 
 

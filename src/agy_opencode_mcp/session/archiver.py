@@ -11,6 +11,12 @@ from typing import Any
 
 from ..contract.models import TokenUsage, TurnTelemetry, VerificationResult
 from ..stream.sanitize import sanitize_text
+from ..util.git import (
+    GitError,
+    resolve_canonical_repo_root_sync,
+    resolve_git_common_dir_sync,
+)
+from ..util.locks import CrossProcessFileLock
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -214,6 +220,42 @@ def _write_archive_sync(path: Path, header: str, content: str, *, append: bool) 
     path.write_text(header + content, encoding="utf-8")
 
 
+def _canonical_target_root(repo_root: Path) -> Path:
+    """Resolve the canonical main repository root, falling back to `repo_root` for non-git dirs."""
+    try:
+        return resolve_canonical_repo_root_sync(repo_root)
+    except GitError:
+        return repo_root.resolve()
+
+
+def _archive_lock_path(repo_root: Path, lock_key: str) -> Path:
+    """Return the per-session OS lock file path shared by all worktrees of a repo."""
+    try:
+        common = resolve_git_common_dir_sync(repo_root)
+    except GitError:
+        common = repo_root.resolve() / ".agents" / ".locks"
+    return common / f"agy-opencode-archive-{lock_key}.lock"
+
+
+def _write_archive_canonical(
+    *,
+    repo_root: Path,
+    archive_dir: str,
+    rel_parts: tuple[str, ...],
+    header: str,
+    content: str,
+    append: bool,
+    lock_key: str,
+) -> str:
+    """Write an archive record into the canonical main repo root under a per-session OS lock."""
+    target_root = _canonical_target_root(repo_root)
+    target = target_root.joinpath(archive_dir, *rel_parts)
+    lock_path = _archive_lock_path(repo_root, lock_key)
+    with CrossProcessFileLock(lock_path):
+        _write_archive_sync(target, header, content, append=append)
+    return _rel_or_abs(target_root, target)
+
+
 def _rel_or_abs(repo_root: Path, path: Path) -> str:
     try:
         return path.resolve().relative_to(repo_root.resolve()).as_posix()
@@ -275,7 +317,6 @@ async def archive_session_turn(
     telemetry: TurnTelemetry | None = None,
 ) -> str:
     """Append a turn audit record to `.agents/opencode/sessions/<session_id>.md`."""
-    target = repo_root / archive_dir / "opencode" / "sessions" / f"{session_id}.md"
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     header = f"# OpenCode Session Audit: `{sanitize_text(session_id, extra_secrets)}`\n\n"
 
@@ -311,8 +352,16 @@ async def archive_session_turn(
         )
     )
 
-    await asyncio.to_thread(_write_archive_sync, target, header, "\n".join(parts), append=True)
-    return _rel_or_abs(repo_root, target)
+    return await asyncio.to_thread(
+        _write_archive_canonical,
+        repo_root=repo_root,
+        archive_dir=archive_dir,
+        rel_parts=("opencode", "sessions", f"{session_id}.md"),
+        header=header,
+        content="\n".join(parts),
+        append=True,
+        lock_key=session_id,
+    )
 
 
 async def archive_discovery_turn(
@@ -336,7 +385,6 @@ async def archive_discovery_turn(
     """Write discovery findings and transcript to `.agents/discovery/<timestamp>_<session_id>.md`."""
     now = dt.datetime.now(dt.timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
-    target = repo_root / archive_dir / "discovery" / f"{stamp}_{session_id}.md"
 
     parts = [
         f"# Discovery Audit: `{sanitize_text(session_id, extra_secrets)}`\n",
@@ -358,5 +406,13 @@ async def archive_discovery_turn(
         )
     )
 
-    await asyncio.to_thread(_write_archive_sync, target, "", "\n".join(parts), append=False)
-    return _rel_or_abs(repo_root, target)
+    return await asyncio.to_thread(
+        _write_archive_canonical,
+        repo_root=repo_root,
+        archive_dir=archive_dir,
+        rel_parts=("discovery", f"{stamp}_{session_id}.md"),
+        header="",
+        content="\n".join(parts),
+        append=False,
+        lock_key=session_id,
+    )

@@ -288,6 +288,7 @@ async def test_mcp_server_registers_5_tools_and_returns_structured_errors(tmp_pa
         "opencode_list_models",
         "opencode_server_control",
         "opencode_reply_interaction",
+        "opencode_worktree_control",
     ]
 
     # Boundary validation error surfaces as isError=True with structuredContent

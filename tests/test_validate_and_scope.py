@@ -13,7 +13,11 @@ from agy_opencode_mcp.contract.models import LimitsSpec, ModelSpec, TargetFiles,
 from agy_opencode_mcp.contract.scope_guard import evaluate_scope
 from agy_opencode_mcp.contract.validate import ValidationError, validate_build_order, validate_discover_order
 from agy_opencode_mcp.daemon.http_client import OpenCodeHTTPError
-from agy_opencode_mcp.util.git import parse_porcelain_z, snapshot_working_tree
+from agy_opencode_mcp.util.git import (
+    create_worktree_sync,
+    parse_porcelain_z,
+    snapshot_working_tree,
+)
 
 
 def _init_git_repo(repo: Path) -> None:
@@ -248,3 +252,315 @@ async def test_variant_defaults_to_high_or_falls_back_to_default(tmp_path: Path)
     explicit = await _validate(explicit_client, ModelSpec(variant="max"))
     assert explicit.model.variant == "max"
     assert explicit_client.variant_calls == 0
+
+
+def _init_unborn_repo(repo: Path) -> None:
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_unborn_head_allows_shared_build_but_rejects_worktree_and_explicit_base_ref(tmp_path: Path) -> None:
+    _init_unborn_repo(tmp_path)
+    cfg = ServerConfig.from_env(tmp_path)
+    client = _StubClient(session_dir=tmp_path)
+
+    order = await validate_build_order(
+        objective="Shared build on an unborn HEAD repository.",
+        target_files=TargetFiles(modify=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id=None,
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+        isolation="shared",
+    )
+    assert order.isolation == "shared"
+    assert order.base_ref == "HEAD"
+
+    # Auto isolation also resolves shared with no active builds and skips HEAD resolution.
+    auto_order = await validate_build_order(
+        objective="Auto build on an unborn HEAD repository.",
+        target_files=TargetFiles(modify=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id=None,
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+    )
+    assert auto_order.isolation == "shared"
+
+    # Worktree isolation needs a resolvable commit.
+    with pytest.raises(ValidationError):
+        await validate_build_order(
+            objective="Worktree build on an unborn HEAD repository.",
+            target_files=TargetFiles(modify=["src/app.py"]),
+            verification=VerificationSpec(command="pytest"),
+            session_id=None,
+            invariants=[],
+            model=None,
+            limits=None,
+            directory=str(tmp_path),
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+            isolation="worktree",
+        )
+
+    # Explicit non-HEAD base ref is validated even in shared mode.
+    with pytest.raises(ValidationError):
+        await validate_build_order(
+            objective="Shared build with an invalid explicit base ref.",
+            target_files=TargetFiles(modify=["src/app.py"]),
+            verification=VerificationSpec(command="pytest"),
+            session_id=None,
+            invariants=[],
+            model=None,
+            limits=None,
+            directory=str(tmp_path),
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+            isolation="shared",
+            base_ref="does-not-exist",
+        )
+
+
+@pytest.mark.asyncio
+async def test_worktree_resolution_validates_against_existing_worktree_and_routes_sessions(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig.from_env(tmp_path)
+    client = _StubClient(session_dir=tmp_path)
+    wt = create_worktree_sync(tmp_path, "lane-one")
+    (Path(wt.path) / "only_in_wt.py").write_text("X = 1\n", encoding="utf-8")
+
+    # Reusing an existing worktree validates target files against the worktree tree.
+    reused = await validate_build_order(
+        objective="Reuse an existing worktree lane for a build.",
+        target_files=TargetFiles(modify=["only_in_wt.py"], read_only=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id=None,
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+        isolation="worktree",
+        worktree_id="lane-one",
+    )
+    assert reused.isolation == "worktree"
+    assert reused.worktree_id == "lane-one"
+    assert reused.repo_root == Path(wt.path)
+    assert reused.worktree_path == Path(wt.path)
+    assert reused.branch_name == "agy-oc/lane-one"
+
+    # Shared isolation rejects worktree-bound lanes.
+    with pytest.raises(ValidationError, match="bound to a Git worktree"):
+        await validate_build_order(
+            objective="Shared build cannot target a worktree lane.",
+            target_files=TargetFiles(modify=["src/app.py"]),
+            verification=VerificationSpec(command="pytest"),
+            session_id=None,
+            invariants=[],
+            model=None,
+            limits=None,
+            directory=str(tmp_path),
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+            isolation="shared",
+            worktree_id="lane-one",
+        )
+
+    # A session located in a managed worktree routes to that worktree.
+    wt_client = _StubClient(session_dir=Path(wt.path))
+    build_order = await validate_build_order(
+        objective="Resume a build session bound to its worktree lane.",
+        target_files=TargetFiles(modify=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id="ses_wt123456",
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=wt_client,  # type: ignore[arg-type]
+    )
+    assert build_order.isolation == "worktree"
+    assert build_order.worktree_id == "lane-one"
+    assert build_order.repo_root == Path(wt.path)
+
+    discover_order = await validate_discover_order(
+        objective="Discover inside a worktree-bound session.",
+        read_only=["src/app.py"],
+        session_id="ses_wt123456",
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=wt_client,  # type: ignore[arg-type]
+    )
+    assert discover_order.repo_root == Path(wt.path)
+    assert discover_order.canonical_root == tmp_path.resolve()
+
+    with pytest.raises(ValidationError, match="bound to a Git worktree"):
+        await validate_build_order(
+            objective="Shared build cannot resume a worktree session.",
+            target_files=TargetFiles(modify=["src/app.py"]),
+            verification=VerificationSpec(command="pytest"),
+            session_id="ses_wt123456",
+            invariants=[],
+            model=None,
+            limits=None,
+            directory=str(tmp_path),
+            config=cfg,
+            client=wt_client,  # type: ignore[arg-type]
+            isolation="shared",
+        )
+
+    # A session bound to the main tree cannot be upgraded to worktree isolation.
+    with pytest.raises(ValidationError, match="main working tree"):
+        await validate_build_order(
+            objective="Worktree isolation cannot resume a main-tree session.",
+            target_files=TargetFiles(modify=["src/app.py"]),
+            verification=VerificationSpec(command="pytest"),
+            session_id="ses_main12345",
+            invariants=[],
+            model=None,
+            limits=None,
+            directory=str(tmp_path),
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+            isolation="worktree",
+        )
+
+    # Session in a different lane than the requested worktree_id is rejected.
+    other_wt = create_worktree_sync(tmp_path, "lane-two")
+    with pytest.raises(ValidationError, match="belongs to worktree lane"):
+        await validate_build_order(
+            objective="Worktree id mismatch with the session lane.",
+            target_files=TargetFiles(modify=["src/app.py"]),
+            verification=VerificationSpec(command="pytest"),
+            session_id="ses_wt123456",
+            invariants=[],
+            model=None,
+            limits=None,
+            directory=str(tmp_path),
+            config=cfg,
+            client=wt_client,  # type: ignore[arg-type]
+            isolation="worktree",
+            worktree_id="lane-two",
+        )
+    assert other_wt.branch_name == "agy-oc/lane-two"
+
+
+@pytest.mark.asyncio
+async def test_scope_guard_excludes_ignored_sibling_paths(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    pre = await snapshot_working_tree(tmp_path)
+    (tmp_path / "src" / "app.py").write_text("print('mine')\n", encoding="utf-8")
+    (tmp_path / "sibling.py").write_text("SIBLING = 1\n", encoding="utf-8")
+    post = await snapshot_working_tree(tmp_path)
+
+    outcome = evaluate_scope(
+        pre_snapshot=pre,
+        post_snapshot=post,
+        authorized_paths=["src/app.py"],
+        ignored_sibling_paths={"sibling.py"},
+    )
+    assert outcome.passed
+    assert outcome.files_changed == ["src/app.py"]
+    assert outcome.violations == []
+
+    # Ignored paths are also excluded when evaluating read-only discovery turns.
+    ro = evaluate_scope(
+        pre_snapshot=pre,
+        post_snapshot=post,
+        authorized_paths=[],
+        ignored_sibling_paths={"sibling.py"},
+    )
+    assert ro.files_changed == ["src/app.py"]
+    assert ro.violations == ["src/app.py"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_main_tree_session_auto_does_not_upgrade_when_worktree_build_active(tmp_path: Path) -> None:
+    import os
+
+    from agy_opencode_mcp.util.locks import FileLeaseRegistry
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig.from_env(tmp_path)
+    client = _StubClient(session_dir=tmp_path)
+    wt = create_worktree_sync(tmp_path, "lane-active")
+    registry = FileLeaseRegistry(tmp_path)
+    assert registry.acquire(
+        owner_id="lease-worktree",
+        mcp_pid=os.getpid(),
+        paths=["src/app.py"],
+        worktree_path=str(wt.path),
+    ).acquired
+
+    # Resuming an existing main-tree session with default isolation="auto" must stay shared.
+    resumed = await validate_build_order(
+        objective="Resume the main-tree session while a worktree build is active.",
+        target_files=TargetFiles(modify=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id="ses_main12345",
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+        isolation="auto",
+    )
+    assert resumed.isolation == "shared"
+    assert resumed.worktree_id is None
+    assert resumed.repo_root == tmp_path.resolve()
+
+    # A brand-new auto build in the main tree also stays shared because the worktree lease
+    # belongs to a different working tree.
+    fresh = await validate_build_order(
+        objective="New auto build in main tree while worktree build is active.",
+        target_files=TargetFiles(modify=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id=None,
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+        isolation="auto",
+    )
+    assert fresh.isolation == "shared"
+
+    # Once a main-tree lease is active, a brand-new auto build still upgrades to a worktree.
+    assert registry.acquire(
+        owner_id="lease-main", mcp_pid=os.getpid(), paths=["src/app.py"], worktree_path=None
+    ).acquired
+    upgraded = await validate_build_order(
+        objective="New auto build in main tree with an active main-tree lease.",
+        target_files=TargetFiles(modify=["src/app.py"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id=None,
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+        isolation="auto",
+    )
+    assert upgraded.isolation == "worktree"
+    assert upgraded.worktree_id is not None
+    registry.release("lease-worktree")
+    registry.release("lease-main")

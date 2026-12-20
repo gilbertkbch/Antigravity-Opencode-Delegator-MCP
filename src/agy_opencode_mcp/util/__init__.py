@@ -1,13 +1,51 @@
-"""Utility helpers for git repository resolution, snapshots, and per-session locks."""
+"""Utility helpers for git repository resolution, worktrees, snapshots, and locks."""
 
-from .git import GitError, is_git_ignored, normalize_rel_path, resolve_git_root, snapshot_working_tree
-from .locks import SessionLockManager
+from .git import (
+    GitError,
+    WorktreeEntry,
+    create_worktree,
+    generate_lane_id,
+    is_git_ignored,
+    list_worktrees,
+    merge_worktree,
+    normalize_rel_path,
+    remove_worktree,
+    resolve_canonical_repo_root,
+    resolve_git_common_dir,
+    resolve_git_root,
+    snapshot_working_tree,
+    validate_lane_id,
+    worktree_diff_stat,
+)
+from .locks import (
+    CrossProcessFileLock,
+    FileLeaseRegistry,
+    FileLockTimeoutError,
+    LeaseAcquireResult,
+    LeaseEntry,
+    SessionLockManager,
+)
 
 __all__ = [
+    "CrossProcessFileLock",
+    "FileLeaseRegistry",
+    "FileLockTimeoutError",
     "GitError",
+    "LeaseAcquireResult",
+    "LeaseEntry",
     "SessionLockManager",
+    "WorktreeEntry",
+    "create_worktree",
+    "generate_lane_id",
     "is_git_ignored",
+    "list_worktrees",
+    "merge_worktree",
     "normalize_rel_path",
+    "remove_worktree",
+    "resolve_canonical_repo_root",
+    "resolve_git_common_dir",
     "resolve_git_root",
     "snapshot_working_tree",
+    "validate_lane_id",
+    "worktree_diff_stat",
 ]

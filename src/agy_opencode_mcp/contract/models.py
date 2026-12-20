@@ -119,6 +119,7 @@ class DelegationResult(BaseModel):
         "aborted",
         "needs_input",
         "partial",
+        "lease_conflict",
     ]
     session_id: str
     files_changed: list[str] = Field(default_factory=list)
@@ -129,6 +130,12 @@ class DelegationResult(BaseModel):
     summary: str
     artifact_path: str = ""
     pending_interaction: PendingInteraction | None = None
+    isolation: Literal["worktree", "shared"] | None = None
+    worktree_path: str | None = None
+    branch_name: str | None = None
+    base_ref: str | None = None
+    diff_stat: str | None = None
+    conflicting_files: list[str] = Field(default_factory=list)
 
 
 class DiscoveryResult(BaseModel):
@@ -188,6 +195,35 @@ class DaemonStatus(BaseModel):
     uptime_s: float = 0.0
     restarts: int = 0
     version: str | None = None
+
+
+class WorktreeInfo(BaseModel):
+    """Metadata for one managed per-lane Git worktree."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lane_id: str
+    worktree_path: str
+    branch_name: str
+    head: str = ""
+    dirty: bool = False
+
+
+class WorktreeControlResult(BaseModel):
+    """Structured output for `opencode_worktree_control`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["list", "diff", "merge", "cleanup"]
+    ok: bool = True
+    message: str = ""
+    lane_id: str | None = None
+    worktree_path: str | None = None
+    branch_name: str | None = None
+    worktrees: list[WorktreeInfo] = Field(default_factory=list)
+    diff_stat: str | None = None
+    merge_commit: str | None = None
+    removed: bool = False
 
 
 class ServerControlResult(BaseModel):

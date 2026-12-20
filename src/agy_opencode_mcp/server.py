@@ -27,8 +27,9 @@ from .contract.models import (
     ServerControlResult,
     TargetFiles,
     VerificationSpec,
+    WorktreeControlResult,
 )
-from .contract.validate import ValidationError
+from .contract.validate import IsolationMode, ValidationError
 from .daemon.http_client import OpenCodeClient, OpenCodeHTTPError
 from .daemon.manager import DaemonPool, DaemonStartupError
 from .state import (
@@ -38,6 +39,7 @@ from .state import (
 )
 from .stream.interactions import make_mcp_interaction_handler
 from .tools.delegation import DelegationService, ProgressCallback
+from .util.git import GitError
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ DELEGATION_TOOL_NAMES: tuple[str, ...] = (
     "delegate_discover",
     "opencode_list_models",
     "opencode_reply_interaction",
+    "opencode_worktree_control",
 )
 STATE_WATCH_INTERVAL_S = 0.1
 DRAIN_TIMEOUT_S = 30.0
@@ -70,9 +73,11 @@ SERVER_INSTRUCTIONS = (
     "switch to the paid DeepSeek v4.1 Flash model or specify another available OpenCode model. "
     "If a tool returns `status: \"needs_input\"` with a `pending_interaction`, ask the user via `ask_question` "
     "(or chat) and call `opencode_reply_interaction` to submit the reply and resume the paused turn. "
-    "On `scope_violation`, `verification_failed`, or `failed`, STOP automated retries and surface the JSON result "
-    "and `artifact_path` to the user. On `partial` (soft-deadline wrap-up), continue the report's unchecked items "
-    "in a fresh session instead of resending the same order."
+    "On `scope_violation`, `verification_failed`, `failed`, or `lease_conflict`, STOP automated retries and surface "
+    "the JSON result and `artifact_path` to the user. On `partial` (soft-deadline wrap-up), continue the report's "
+    "unchecked items in a fresh session instead of resending the same order. "
+    "Use `isolation='auto'` (default) so parallel builds automatically run in isolated per-lane Git worktrees; "
+    "manage lanes with `opencode_worktree_control` (`list`, `diff`, `merge`, `cleanup`)."
 )
 
 
@@ -218,6 +223,8 @@ class _ToolToggleController:
         self._mcp.add_tool(control_fn, **control_kwargs)
         if enabled:
             fn, kwargs = self._specs["opencode_reply_interaction"]
+            self._mcp.add_tool(fn, **kwargs)
+            fn, kwargs = self._specs["opencode_worktree_control"]
             self._mcp.add_tool(fn, **kwargs)
 
     async def sync_tools(self, enabled: bool) -> None:
@@ -444,6 +451,9 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         model: ModelSpec | None = None,
         limits: LimitsSpec | None = None,
         directory: str | None = None,
+        isolation: IsolationMode = "auto",
+        base_ref: str = "HEAD",
+        worktree_id: str | None = None,
         ctx: Context | None = None,
     ) -> CallToolResult:
         capture_session(ctx)
@@ -456,6 +466,9 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             model=model,
             limits=limits,
             directory=directory,
+            isolation=isolation,
+            base_ref=base_ref,
+            worktree_id=worktree_id,
             on_progress=_progress_callback(ctx),
             on_interaction=make_mcp_interaction_handler(ctx),
         )
@@ -542,11 +555,33 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
         )
         return _tool_result(payload, is_error=is_err)
 
+    async def opencode_worktree_control(
+        action: Literal["list", "diff", "merge", "cleanup"] = "list",
+        lane_id: str | None = None,
+        strategy: Literal["merge", "squash", "cherry-pick"] = "merge",
+        force: bool = False,
+        directory: str | None = None,
+        ctx: Context | None = None,
+    ) -> CallToolResult:
+        capture_session(ctx)
+        try:
+            res: WorktreeControlResult = await service.worktree_control(
+                action,
+                lane_id=lane_id,
+                strategy=strategy,
+                force=force,
+                directory=directory,
+            )
+            return _tool_result(res.model_dump(), is_error=False)
+        except (ValidationError, GitError, DaemonStartupError, OpenCodeHTTPError) as exc:
+            return _tool_result({"error": str(exc)}, is_error=True)
+
     specs = _delegation_tool_specs_from_callables(
         delegate_build=delegate_build,
         delegate_discover=delegate_discover,
         opencode_list_models=opencode_list_models,
         opencode_reply_interaction=opencode_reply_interaction,
+        opencode_worktree_control=opencode_worktree_control,
     )
     controller = _ToolToggleController(
         mcp,
@@ -591,6 +626,10 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             if mcp._idle_evict_task is evict_task:
                 mcp._idle_evict_task = None
             await client.close()
+            try:
+                await service.release_paused_turns()
+            except Exception:
+                logger.debug("Paused-turn lease cleanup failed", exc_info=True)
             await daemon.stop_all()
             await daemon.remove_manifest()
 
@@ -604,9 +643,10 @@ def _delegation_tool_specs_from_callables(
     delegate_discover: Callable[..., Any],
     opencode_list_models: Callable[..., Any],
     opencode_reply_interaction: Callable[..., Any],
+    opencode_worktree_control: Callable[..., Any] | None = None,
 ) -> dict[str, ToolSpec]:
-    """Build the exact metadata for the four toggleable delegation tools."""
-    return {
+    """Build the exact metadata for the toggleable delegation tools."""
+    specs: dict[str, ToolSpec] = {
         "delegate_build": (
             delegate_build,
             {
@@ -615,7 +655,10 @@ def _delegation_tool_specs_from_callables(
                 "description": (
                     "Execute a scoped work order in a persistent OpenCode session with pre/post git Scope Guard, "
                     "live streaming Token Guard, independent verification, and automatic markdown archival. "
-                    "Pass `session_id` to continue an existing OpenCode session (scope is re-authorized every turn)."
+                    "Pass `session_id` to continue an existing OpenCode session (scope is re-authorized every turn). "
+                    "`isolation='auto'` (default) uses the shared tree for a lone build and transparently upgrades "
+                    "to an isolated per-lane Git worktree when another build is active; `isolation='shared'` fails "
+                    "fast with `status='lease_conflict'` on overlapping file leases."
                 ),
                 "annotations": ToolAnnotations(
                     read_only_hint=False,
@@ -674,6 +717,27 @@ def _delegation_tool_specs_from_callables(
             },
         ),
     }
+    if opencode_worktree_control is not None:
+        specs["opencode_worktree_control"] = (
+            opencode_worktree_control,
+            {
+                "name": "opencode_worktree_control",
+                "title": "Manage OpenCode Worktree Lanes",
+                "description": (
+                    "Inspect and integrate per-lane Git worktrees created for isolated parallel builds: "
+                    "'list' managed lanes, 'diff' a lane against the main HEAD, 'merge' a lane "
+                    "(`strategy='merge'|'squash'|'cherry-pick'`; dirty lane edits are auto-committed first), "
+                    "or 'cleanup' a lane and its `agy-oc/<lane_id>` branch (`force=True` for dirty or unmerged lanes)."
+                ),
+                "annotations": ToolAnnotations(
+                    read_only_hint=False,
+                    destructive_hint=True,
+                    idempotent_hint=False,
+                    open_world_hint=False,
+                ),
+            },
+        )
+    return specs
 
 
 def main(argv: Sequence[str] | None = None) -> None:

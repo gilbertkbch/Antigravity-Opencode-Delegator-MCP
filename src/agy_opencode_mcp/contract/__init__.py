@@ -14,6 +14,8 @@ from .models import (
     TurnTelemetry,
     VerificationResult,
     VerificationSpec,
+    WorktreeControlResult,
+    WorktreeInfo,
 )
 from .scope_guard import ScopeCheckOutcome, evaluate_scope
 from .validate import ValidatedBuildOrder, ValidatedDiscoverOrder, ValidationError, validate_build_order, validate_discover_order
@@ -36,6 +38,8 @@ __all__ = [
     "ValidationError",
     "VerificationResult",
     "VerificationSpec",
+    "WorktreeControlResult",
+    "WorktreeInfo",
     "evaluate_scope",
     "validate_build_order",
     "validate_discover_order",

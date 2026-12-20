@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import os
+import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,9 +27,12 @@ from ...contract.models import (
     TurnTelemetry,
     VerificationResult,
     VerificationSpec,
+    WorktreeControlResult,
+    WorktreeInfo,
 )
 from ...contract.scope_guard import ScopeCheckOutcome, evaluate_scope
 from ...contract.validate import (
+    IsolationMode,
     ValidatedBuildOrder,
     ValidatedDiscoverOrder,
     ValidationError,
@@ -38,8 +46,25 @@ from ...stream.interactions import InteractionCallback
 from ...stream.sanitize import sanitize_text
 from ...stream.token_guard import ProgressCallback, TokenGuard
 from ...state import read_delegator_enabled, write_delegator_enabled
-from ...util.git import snapshot_working_tree
-from ...util.locks import SessionLockManager
+from ...util.git import (
+    WORKTREES_DIR_NAME,
+    WORKTREE_BRANCH_PREFIX,
+    GitError,
+    create_worktree,
+    generate_lane_id,
+    list_worktrees,
+    merge_worktree,
+    remove_worktree,
+    resolve_canonical_repo_root,
+    resolve_git_common_dir,
+    resolve_git_root,
+    resolve_head_commit_sync,
+    snapshot_working_tree,
+    validate_lane_id,
+    worktree_diff_stat,
+    worktree_branch_name,
+)
+from ...util.locks import FileLeaseRegistry, SessionLockManager
 from .prompts import build_discover_prompt, build_worker_prompt
 from .results import (
     TurnOutcome,
@@ -60,6 +85,30 @@ from .turns import (
 ValidatedOrder = ValidatedBuildOrder | ValidatedDiscoverOrder
 _OrderT = TypeVar("_OrderT", ValidatedBuildOrder, ValidatedDiscoverOrder)
 _ResultT = TypeVar("_ResultT", DelegationResult, DiscoveryResult)
+
+# OpenCode v2 read-only permission ruleset for `delegate_discover` (verified against
+# opencode v2.5.0 `Permission.Ruleset`: action/resource/effect, `edit` covers edit/write/patch,
+# `shell` and `subagent` are the V2 action names; unmatched actions fall through to `ask`).
+DISCOVER_PERMISSIONS: list[dict[str, str]] = [
+    {"action": "read", "resource": "*", "effect": "allow"},
+    {"action": "glob", "resource": "*", "effect": "allow"},
+    {"action": "grep", "resource": "*", "effect": "allow"},
+    {"action": "skill", "resource": "*", "effect": "allow"},
+    {"action": "edit", "resource": "*", "effect": "deny"},
+    {"action": "shell", "resource": "*", "effect": "deny"},
+    {"action": "subagent", "resource": "*", "effect": "deny"},
+    {"action": "webfetch", "resource": "*", "effect": "deny"},
+    {"action": "websearch", "resource": "*", "effect": "deny"},
+    {"action": "generate_image", "resource": "*", "effect": "deny"},
+    {"action": "external_directory", "resource": "*", "effect": "deny"},
+]
+
+
+def _same_path(left: str, right: str) -> bool:
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+    except OSError:
+        return os.path.normcase(left) == os.path.normcase(right)
 
 
 def format_needs_input_summary(interaction: PendingInteraction) -> str:
@@ -110,13 +159,23 @@ def _build_failure_result(
     session_id: str | None,
     verification: VerificationSpec,
     summary: str,
+    order: ValidatedBuildOrder | None = None,
 ) -> DelegationResult:
+    isolation_fields: dict[str, Any] = {}
+    if order is not None:
+        isolation_fields = {
+            "isolation": order.isolation,
+            "worktree_path": str(order.worktree_path) if order.worktree_path is not None else None,
+            "branch_name": order.branch_name,
+            "base_ref": order.base_ref if order.isolation == "worktree" else None,
+        }
     return DelegationResult(
         status="failed",
         session_id=session_id or "",
         verification_results=VerificationResult(command=verification.command, skipped=True),
         telemetry=TurnTelemetry(recommend_fresh_session=True),
         summary=summary,
+        **isolation_fields,
     )
 
 
@@ -143,6 +202,18 @@ class _PausedTurn:
     pending_interaction: PendingInteraction
     worker_elapsed_s: float = 0.0
     daemon_handle: DaemonManager | None = None
+    lease_owner_id: str | None = None
+    turn_started_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _IsolationSetup:
+    """Resolved isolation state for one build turn (order, lease owner, or conflict/error)."""
+
+    order: ValidatedBuildOrder
+    owner_id: str | None = None
+    conflict_result: DelegationResult | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +293,9 @@ class DelegationService:
         model: ModelSpec | None = None,
         limits: LimitsSpec | None = None,
         directory: str | None = None,
+        isolation: IsolationMode = "auto",
+        base_ref: str = "HEAD",
+        worktree_id: str | None = None,
         on_progress: ProgressCallback | None = None,
         on_interaction: InteractionCallback | None = None,
     ) -> tuple[DelegationResult, bool]:
@@ -238,6 +312,9 @@ class DelegationService:
                 directory=directory,
                 config=self.config,
                 client=self.client,
+                isolation=isolation,
+                base_ref=base_ref,
+                worktree_id=worktree_id,
             )
         except (ValidationError, DaemonStartupError, OpenCodeHTTPError) as exc:
             summary = sanitize_text(str(exc), self.daemon.all_secret_values())
@@ -256,19 +333,21 @@ class DelegationService:
                 session_id=build_order.session_id,
                 verification=build_order.verification,
                 summary=summary,
+                order=build_order,
             )
 
         return await self._run_order_pipeline(
             order,
-            lock_key=order.session_id or f"__new__:{order.repo_root}",
+            lock_key=order.session_id,
             title=order.objective[:80],
-            prompt_text=build_worker_prompt(order, shell=self.config.worker_shell),
+            prompt_builder=lambda build_order: build_worker_prompt(build_order, shell=self.config.worker_shell),
             authorized_paths=(*order.modify, *order.create),
             on_progress=on_progress,
             on_interaction=on_interaction,
             finalize=_finalize,
             needs_input=self._needs_input_result,
             transport_failure=_transport_failure,
+            permissions=None,
         )
 
     async def delegate_discover(
@@ -309,53 +388,255 @@ class DelegationService:
 
         return await self._run_order_pipeline(
             order,
-            lock_key=order.session_id or f"__discover__:{order.repo_root}",
+            lock_key=order.session_id,
             title=f"discover: {order.objective[:70]}",
-            prompt_text=build_discover_prompt(order, shell=self.config.worker_shell),
+            prompt_builder=lambda discover_order: build_discover_prompt(
+                discover_order, shell=self.config.worker_shell
+            ),
             authorized_paths=(),
             on_progress=on_progress,
             on_interaction=on_interaction,
             finalize=_finalize,
             needs_input=self._needs_input_result,
             transport_failure=_transport_failure,
+            permissions=DISCOVER_PERMISSIONS,
         )
 
     async def _run_order_pipeline(
         self,
         order: _OrderT,
         *,
-        lock_key: str,
+        lock_key: str | None,
         title: str,
-        prompt_text: str,
+        prompt_builder: Callable[[_OrderT], str],
         authorized_paths: Sequence[str],
         on_progress: ProgressCallback | None,
         on_interaction: InteractionCallback | None,
         finalize: Callable[[_OrderT, TurnOutcome], Awaitable[tuple[_ResultT, bool]]],
         needs_input: Callable[[_OrderT, str, PendingInteraction], _ResultT],
         transport_failure: Callable[[_OrderT, str], _ResultT],
+        permissions: list[dict[str, str]] | None = None,
     ) -> tuple[_ResultT, bool]:
-        """Execute a validated order under its session lock and map pause/transport outcomes."""
-        async with self.locks.get(lock_key):
+        """Execute a validated order under its session lock and map pause/transport outcomes.
+
+        Locks only on a real `session_id` (preventing concurrent prompts to the same OpenCode
+        session); new sessions and parallel discovery runs no longer serialize on repo-wide
+        `__new__:` / `__discover__:` locks. Build turns acquire a cross-process file lease (and
+        a per-lane Git worktree when isolated) before touching the working tree.
+        """
+        lock_cm = self.locks.get(lock_key) if lock_key else contextlib.nullcontext()
+        async with lock_cm:
+            lease_owner_id: str | None = None
+            lease_retained_for_pause = False
             try:
-                async with self.daemon.acquire(order.repo_root) as daemon_handle:
-                    turn = await self._execute_turn(
-                        session_id=order.session_id,
-                        repo_root=order.repo_root,
-                        title=title,
-                        prompt_text=prompt_text,
-                        model=order.model,
-                        limits=order.limits,
-                        authorized_paths=authorized_paths,
-                        on_progress=on_progress,
-                        on_interaction=on_interaction,
-                        daemon_handle=daemon_handle,
-                    )
-                    if turn.pending_interaction is not None:
-                        self._record_paused_turn(order, turn, authorized_paths, daemon_handle)
-                        return needs_input(order, turn.session_id, turn.pending_interaction), False
-                    return await finalize(order, turn)
-            except (DaemonStartupError, OpenCodeHTTPError) as exc:
-                return transport_failure(order, self._format_transport_error(exc, order.model)), True
+                if isinstance(order, ValidatedBuildOrder):
+                    setup = await self._setup_build_isolation(order)
+                    if setup.conflict_result is not None:
+                        return setup.conflict_result, True  # type: ignore[return-value]
+                    if setup.error is not None:
+                        return transport_failure(order, setup.error), True
+                    order = setup.order  # type: ignore[assignment]
+                    lease_owner_id = setup.owner_id
+                prompt_text = prompt_builder(order)
+                try:
+                    async with self.daemon.acquire(order.repo_root) as daemon_handle:
+                        turn = await self._execute_turn(
+                            session_id=order.session_id,
+                            repo_root=order.repo_root,
+                            title=title,
+                            prompt_text=prompt_text,
+                            model=order.model,
+                            limits=order.limits,
+                            authorized_paths=authorized_paths,
+                            on_progress=on_progress,
+                            on_interaction=on_interaction,
+                            daemon_handle=daemon_handle,
+                            permissions=permissions,
+                            lease_owner_id=lease_owner_id,
+                            order=order,
+                        )
+                        if turn.pending_interaction is not None:
+                            self._record_paused_turn(
+                                order,
+                                turn,
+                                authorized_paths,
+                                daemon_handle,
+                                lease_owner_id=lease_owner_id,
+                            )
+                            lease_retained_for_pause = True
+                            return needs_input(order, turn.session_id, turn.pending_interaction), False
+                        return await finalize(order, turn)
+                except (DaemonStartupError, OpenCodeHTTPError) as exc:
+                    return transport_failure(order, self._format_transport_error(exc, order.model)), True
+            finally:
+                if lease_owner_id is not None and not lease_retained_for_pause:
+                    await self._release_lease(order, lease_owner_id)
+
+    def _snapshot_exclude_prefixes(self) -> tuple[str, ...]:
+        """Agent-managed archive/lock directories that must never count as worker edits."""
+        raw = (self.config.archive_dir or "").replace("\\", "/").strip().strip("/")
+        if not raw or Path(raw).is_absolute() or ":" in raw:
+            return ()
+        return (f"{raw}/opencode", f"{raw}/discovery", f"{raw}/.locks")
+
+    def _registry_for_order(self, order: ValidatedOrder) -> FileLeaseRegistry:
+        root = order.canonical_root or order.repo_root
+        return FileLeaseRegistry(
+            root,
+            common_dir=order.common_dir,
+            retention_s=float(self.config.wall_clock_s_ceiling),
+        )
+
+    async def _common_dir_for(self, order: ValidatedOrder) -> Path:
+        if order.common_dir is not None:
+            return order.common_dir
+        return await resolve_git_common_dir(order.canonical_root or order.repo_root)
+
+    @staticmethod
+    def _tree_key(order: ValidatedOrder) -> str | None:
+        """Lease/verify key for the effective working tree (`None` = canonical main tree)."""
+        try:
+            root = order.repo_root.resolve()
+            canonical = (order.canonical_root or order.repo_root).resolve()
+        except OSError:
+            return str(order.repo_root)
+        return None if root == canonical else str(root)
+
+    def _lease_conflict_result(
+        self, order: ValidatedBuildOrder, conflicts: Sequence[str]
+    ) -> DelegationResult:
+        files = sorted({str(p) for p in conflicts if p})
+        if order.isolation == "worktree":
+            lane = order.worktree_id or ""
+            detail = f"requested files ({', '.join(files)})" if files else "the requested files"
+            summary = (
+                f"LEASE CONFLICT: worktree lane {lane!r} is already held by another active build "
+                f"({detail}). Wait for the active build on this lane to finish or use a different worktree_id."
+            )
+        else:
+            summary = (
+                "LEASE CONFLICT: requested files are leased by another active build in the shared "
+                f"working tree: {', '.join(files)}. Retry with isolation='worktree' or wait for the sibling build."
+            )
+        return DelegationResult(
+            status="lease_conflict",
+            session_id=order.session_id or "",
+            verification_results=VerificationResult(command=order.verification.command, skipped=True),
+            telemetry=TurnTelemetry(recommend_fresh_session=False),
+            summary=summary,
+            isolation=order.isolation,
+            worktree_path=str(order.worktree_path) if order.worktree_path is not None else None,
+            branch_name=order.branch_name,
+            base_ref=order.base_ref if order.isolation == "worktree" else None,
+            conflicting_files=files,
+        )
+
+    async def _release_lease(self, order: ValidatedOrder, owner_id: str) -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(self._registry_for_order(order).release, owner_id)
+
+    async def _setup_build_isolation(self, order: ValidatedBuildOrder) -> _IsolationSetup:
+        """Create/reuse the worktree if needed and acquire the cross-process lease.
+
+        Explicit `isolation="shared"` fails fast with `status="lease_conflict"` on overlap.
+        `isolation="auto"` for a brand-new session resolves atomically under the lease lock:
+        if any active build or overlapping path exists at acquisition time, it transparently
+        upgrades the turn to a fresh per-lane Git worktree instead of returning a conflict.
+        """
+        registry = self._registry_for_order(order)
+        owner_id = f"lease-{uuid.uuid4().hex}"
+        paths = [*order.modify, *order.create]
+        mcp_pid = os.getpid()
+        canonical_root = order.canonical_root or order.repo_root
+
+        if order.isolation == "worktree":
+            assert order.worktree_id is not None and order.worktree_path is not None
+            try:
+                await create_worktree(canonical_root, order.worktree_id, base_ref=order.base_ref)
+            except GitError as exc:
+                return _IsolationSetup(
+                    order=order,
+                    error=f"Failed to prepare worktree lane {order.worktree_id!r}: {exc}",
+                )
+            result = await asyncio.to_thread(
+                registry.acquire,
+                owner_id=owner_id,
+                mcp_pid=mcp_pid,
+                paths=paths,
+                worktree_path=str(order.worktree_path),
+            )
+            if not result.acquired:
+                return _IsolationSetup(
+                    order=order,
+                    conflict_result=self._lease_conflict_result(order, result.conflicting_paths),
+                )
+            return _IsolationSetup(order=order, owner_id=owner_id)
+
+        auto_upgrade = order.requested_isolation == "auto" and order.session_id is None
+        tree_key = self._tree_key(order)
+        result = await asyncio.to_thread(
+            registry.acquire,
+            owner_id=owner_id,
+            mcp_pid=mcp_pid,
+            paths=paths,
+            worktree_path=tree_key,
+            upgrade_if_active=auto_upgrade,
+        )
+        if result.acquired:
+            return _IsolationSetup(order=order, owner_id=owner_id)
+        if not (auto_upgrade and result.auto_upgrade):
+            return _IsolationSetup(
+                order=order,
+                conflict_result=self._lease_conflict_result(order, result.conflicting_paths),
+            )
+
+        lane = generate_lane_id()
+        common_dir = await self._common_dir_for(order)
+        worktree_path = common_dir / WORKTREES_DIR_NAME / lane
+        try:
+            await create_worktree(canonical_root, lane, base_ref=order.base_ref)
+        except GitError as exc:
+            return _IsolationSetup(order=order, error=f"Failed to prepare worktree lane {lane!r}: {exc}")
+        upgraded = replace(
+            order,
+            isolation="worktree",
+            worktree_id=lane,
+            worktree_path=worktree_path,
+            branch_name=worktree_branch_name(lane),
+            repo_root=worktree_path,
+        )
+        result2 = await asyncio.to_thread(
+            registry.acquire,
+            owner_id=owner_id,
+            mcp_pid=mcp_pid,
+            paths=paths,
+            worktree_path=str(worktree_path),
+        )
+        if not result2.acquired:
+            return _IsolationSetup(
+                order=upgraded,
+                conflict_result=self._lease_conflict_result(upgraded, result2.conflicting_paths),
+            )
+        return _IsolationSetup(order=upgraded, owner_id=owner_id)
+
+    async def _ignored_sibling_paths(
+        self,
+        order: ValidatedOrder,
+        *,
+        owner_id: str | None,
+        since: float,
+    ) -> set[str]:
+        """Paths leased by sibling builds in the same working tree at/after `since`."""
+        try:
+            registry = self._registry_for_order(order)
+            return await asyncio.to_thread(
+                registry.sibling_paths_overlapping,
+                exclude_owner_id=owner_id or "",
+                since=since,
+                worktree_path=self._tree_key(order),
+            )
+        except Exception:
+            return set()
 
     async def list_models(self, provider: str | None = None, directory: str | None = None) -> ListModelsResult:
         """Enumerate available OpenCode models."""
@@ -436,6 +717,129 @@ class DelegationService:
     def _current_info(self, target_dir: Path | None) -> Any:
         return self.daemon.info(target_dir) if target_dir is not None else self.daemon.info()
 
+    async def worktree_control(
+        self,
+        action: Literal["list", "diff", "merge", "cleanup"] = "list",
+        *,
+        lane_id: str | None = None,
+        strategy: Literal["merge", "squash", "cherry-pick"] = "merge",
+        force: bool = False,
+        directory: str | None = None,
+    ) -> WorktreeControlResult:
+        """List, diff, merge, or clean up managed per-lane Git worktrees."""
+        raw_dir = Path(directory).expanduser() if directory else self.config.default_directory
+        requested_root = await resolve_git_root(raw_dir)
+        canonical_root = await resolve_canonical_repo_root(requested_root)
+        common_dir = await resolve_git_common_dir(requested_root)
+        worktrees_dir = common_dir / WORKTREES_DIR_NAME
+
+        if action == "list":
+            entries = await list_worktrees(canonical_root)
+            infos = [
+                WorktreeInfo(
+                    lane_id=entry.lane_id,
+                    worktree_path=str(entry.path),
+                    branch_name=entry.branch_name,
+                    head=entry.head,
+                    dirty=entry.dirty,
+                )
+                for entry in entries
+            ]
+            return WorktreeControlResult(
+                action="list",
+                ok=True,
+                worktrees=infos,
+                message=f"{len(infos)} managed worktree(s).",
+            )
+
+        if not lane_id:
+            raise ValidationError(f"lane_id is required when action={action!r}.")
+        lane = validate_lane_id(lane_id)
+        worktree_path = worktrees_dir / lane
+        branch_name = worktree_branch_name(lane)
+
+        if action == "diff":
+            if not worktree_path.is_dir():
+                raise ValidationError(f"Unknown worktree lane: {lane!r}.")
+            try:
+                base = await asyncio.to_thread(resolve_head_commit_sync, canonical_root)
+            except GitError:
+                base = "HEAD"
+            diff_stat = await worktree_diff_stat(worktree_path, base_ref=base)
+            return WorktreeControlResult(
+                action="diff",
+                ok=True,
+                lane_id=lane,
+                worktree_path=str(worktree_path),
+                branch_name=branch_name,
+                diff_stat=diff_stat,
+                message=f"Diff for worktree lane {lane} against main HEAD.",
+            )
+
+        if action == "merge":
+            if not force:
+                leases = await asyncio.to_thread(
+                    FileLeaseRegistry(
+                        canonical_root,
+                        common_dir=common_dir,
+                        retention_s=float(self.config.wall_clock_s_ceiling),
+                    ).list_leases
+                )
+                active = [
+                    lease
+                    for lease in leases
+                    if lease.worktree_path and _same_path(lease.worktree_path, str(worktree_path))
+                ]
+                if active:
+                    raise ValidationError(
+                        f"Worktree lane {lane!r} is held by an active build; finish or abort it, or pass force=True."
+                    )
+            merge_commit = await merge_worktree(canonical_root, lane, strategy=strategy, force=force)
+            message = f"Merged worktree lane {lane} into the main repository via {strategy}."
+            if strategy in {"squash", "cherry-pick"}:
+                message += f" Branch {branch_name} was not marked merged; cleanup will require force=True."
+            return WorktreeControlResult(
+                action="merge",
+                ok=True,
+                lane_id=lane,
+                worktree_path=str(worktree_path),
+                branch_name=branch_name,
+                merge_commit=merge_commit,
+                message=message,
+            )
+
+        if action == "cleanup":
+            registry = FileLeaseRegistry(
+                canonical_root,
+                common_dir=common_dir,
+                retention_s=float(self.config.wall_clock_s_ceiling),
+            )
+            if force:
+                await asyncio.to_thread(registry.release_worktree, str(worktree_path))
+            else:
+                leases = await asyncio.to_thread(registry.list_leases)
+                active = [
+                    lease
+                    for lease in leases
+                    if lease.worktree_path and _same_path(lease.worktree_path, str(worktree_path))
+                ]
+                if active:
+                    raise ValidationError(
+                        f"Worktree lane {lane!r} is held by an active build; finish or abort it, or pass force=True."
+                    )
+            await remove_worktree(canonical_root, lane, force=force)
+            return WorktreeControlResult(
+                action="cleanup",
+                ok=True,
+                lane_id=lane,
+                worktree_path=str(worktree_path),
+                branch_name=branch_name,
+                removed=True,
+                message=f"Removed worktree lane {lane} and deleted branch {branch_name}.",
+            )
+
+        raise ValidationError(f"Unknown worktree control action: {action!r}.")
+
     async def _control_status(
         self,
         target_dir: Path | None,
@@ -462,14 +866,52 @@ class DelegationService:
         self, session_id: str | None, target_dir: Path | None
     ) -> _ControlOutcome:
         enabled = read_delegator_enabled(self.config.state_file)
-        if not session_id:
+        cleaned_sid = (session_id or "").strip()
+        if not cleaned_sid:
             raise ValidationError("session_id is required when action='abort'.")
-        aborted = await self.client.abort_session(session_id, directory=target_dir)
+        paused = self._paused_turns.get(cleaned_sid)
+        effective_dir = target_dir or (paused.order.repo_root if paused is not None else None)
+        release_paused = False
+        try:
+            aborted = await self.client.abort_session(cleaned_sid, directory=effective_dir)
+            release_paused = True
+        except OpenCodeHTTPError as exc:
+            if exc.status_code not in {404, 503}:
+                raise
+            # Session already gone (404) or daemon unreachable (disconnect/503): still release
+            # the paused turn's daemon ref and file lease so leases never stick.
+            aborted = False
+            release_paused = True
+        finally:
+            if release_paused and paused is not None:
+                self._paused_turns.pop(cleaned_sid, None)
+                if paused.daemon_handle is not None:
+                    self.daemon.release_paused(paused.daemon_handle)
+                if paused.lease_owner_id:
+                    await self._release_lease(paused.order, paused.lease_owner_id)
         return _ControlOutcome(
             delegator_enabled=enabled,
-            message=f"Aborted session {session_id}.",
+            message=f"Aborted session {cleaned_sid}.",
             aborted=aborted,
         )
+
+    async def release_paused_turns(self) -> int:
+        """Release daemon paused refs and file leases for all still-paused turns.
+
+        Called on abort and during server shutdown so paused turns never leak cross-process
+        file leases or daemon reference counts.
+        """
+        released = 0
+        for paused_session_id in list(self._paused_turns):
+            paused = self._paused_turns.pop(paused_session_id, None)
+            if paused is None:
+                continue
+            released += 1
+            if paused.daemon_handle is not None:
+                self.daemon.release_paused(paused.daemon_handle)
+            if paused.lease_owner_id:
+                await self._release_lease(paused.order, paused.lease_owner_id)
+        return released
 
     async def _control_set_enabled(
         self,
@@ -574,6 +1016,8 @@ class DelegationService:
             finally:
                 if paused.daemon_handle is not None:
                     self.daemon.release_paused(paused.daemon_handle)
+                if paused.lease_owner_id and cleaned_sid not in self._paused_turns:
+                    await self._release_lease(paused.order, paused.lease_owner_id)
 
     @staticmethod
     def _validate_reply_input(
@@ -655,6 +1099,9 @@ class DelegationService:
                 stream=stream,
                 guard=paused.guard,
                 secrets=paused.secrets,
+                lease_owner_id=paused.lease_owner_id,
+                order=paused.order,
+                turn_started_at=paused.turn_started_at,
             )
             final_res, is_err = await self._finalize_order_turn(paused.order, turn)
             return final_res.model_dump(), is_err
@@ -678,14 +1125,19 @@ class DelegationService:
         on_progress: ProgressCallback | None,
         on_interaction: InteractionCallback | None = None,
         daemon_handle: DaemonManager | None = None,
+        permissions: list[dict[str, str]] | None = None,
+        lease_owner_id: str | None = None,
+        order: ValidatedOrder | None = None,
     ) -> TurnOutcome:
         """Ensure the daemon, stream one turn, and capture scope/telemetry state."""
         dm = daemon_handle or await self.daemon.ensure_running(repo_root)
-        pre_snapshot = await snapshot_working_tree(repo_root)
+        exclude_prefixes = self._snapshot_exclude_prefixes()
+        pre_snapshot = await snapshot_working_tree(repo_root, exclude_prefixes=exclude_prefixes)
+        turn_started_at = time.time()
 
         active_session_id = session_id
         if active_session_id is None:
-            created = await self.client.create_session(title=title, directory=repo_root)
+            created = await self.client.create_session(title=title, directory=repo_root, permissions=permissions)
             active_session_id = str(created["id"])
 
         secrets = dm.credentials.secret_values()
@@ -716,6 +1168,7 @@ class DelegationService:
                 guard=guard,
                 secrets=secrets,
                 pre_snapshot=pre_snapshot,
+                turn_started_at=turn_started_at,
             )
 
         return await self._build_turn_outcome(
@@ -726,6 +1179,9 @@ class DelegationService:
             stream=stream,
             guard=guard,
             secrets=secrets,
+            lease_owner_id=lease_owner_id,
+            order=order,
+            turn_started_at=turn_started_at,
         )
 
     async def _build_turn_outcome(
@@ -738,13 +1194,26 @@ class DelegationService:
         stream: StreamOutcome,
         guard: TokenGuard,
         secrets: list[str],
+        lease_owner_id: str | None = None,
+        order: ValidatedOrder | None = None,
+        turn_started_at: float = 0.0,
     ) -> TurnOutcome:
         """Capture post-turn scope diff and session records into a `TurnOutcome`."""
-        post_snapshot = await snapshot_working_tree(repo_root)
+        post_snapshot = await snapshot_working_tree(
+            repo_root, exclude_prefixes=self._snapshot_exclude_prefixes()
+        )
+        ignored_sibling_paths: set[str] = set()
+        if order is not None:
+            ignored_sibling_paths = await self._ignored_sibling_paths(
+                order,
+                owner_id=lease_owner_id,
+                since=turn_started_at,
+            )
         scope = evaluate_scope(
             pre_snapshot=pre_snapshot,
             post_snapshot=post_snapshot,
             authorized_paths=list(authorized_paths),
+            ignored_sibling_paths=ignored_sibling_paths,
         )
         messages, session_meta = await self._turn_runner.fetch_session_records(session_id, repo_root)
         return self._make_turn_outcome(
@@ -756,6 +1225,7 @@ class DelegationService:
             guard=guard,
             secrets=secrets,
             pre_snapshot=pre_snapshot,
+            turn_started_at=turn_started_at,
         )
 
     @staticmethod
@@ -769,6 +1239,7 @@ class DelegationService:
         guard: TokenGuard,
         secrets: list[str],
         pre_snapshot: dict[str, str],
+        turn_started_at: float = 0.0,
     ) -> TurnOutcome:
         return TurnOutcome(
             session_id=session_id,
@@ -785,6 +1256,7 @@ class DelegationService:
             worker_elapsed_s=stream.worker_elapsed_s,
             wrapped_up=stream.wrapped_up,
             wrapup_at_s=stream.wrapup_at_s,
+            turn_started_at=turn_started_at,
         )
 
     def _record_paused_turn(
@@ -793,6 +1265,8 @@ class DelegationService:
         turn: TurnOutcome,
         authorized_paths: Sequence[str],
         daemon_handle: DaemonManager | None = None,
+        *,
+        lease_owner_id: str | None = None,
     ) -> None:
         assert turn.pending_interaction is not None
         if daemon_handle is not None:
@@ -808,6 +1282,8 @@ class DelegationService:
             pending_interaction=turn.pending_interaction,
             worker_elapsed_s=turn.worker_elapsed_s,
             daemon_handle=daemon_handle,
+            lease_owner_id=lease_owner_id,
+            turn_started_at=turn.turn_started_at or time.time(),
         )
 
     @staticmethod
@@ -824,6 +1300,10 @@ class DelegationService:
                 verification_results=VerificationResult(command=order.verification.command, skipped=True),
                 summary=summary,
                 pending_interaction=interaction,
+                isolation=order.isolation,
+                worktree_path=str(order.worktree_path) if order.worktree_path is not None else None,
+                branch_name=order.branch_name,
+                base_ref=order.base_ref if order.isolation == "worktree" else None,
             )
         return DiscoveryResult(
             status="needs_input",
