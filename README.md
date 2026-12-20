@@ -179,7 +179,7 @@ Options:
 
 Example: `./setup.sh --dev --target-repo /path/to/target-repo`
 
-> **Target repository `.gitignore`:** If you didn't pass `--target-repo` (or add a new target repo later), add `.opencode-serve.pid`, `.agents/opencode/`, and `.agents/discovery/` to that repo's `.gitignore` so session archives and daemon lockfiles aren't tracked.
+> **Target repository `.gitignore`:** If you didn't pass `--target-repo` (or add a new target repo later), add `.agents/opencode/` and `.agents/discovery/` to that repo's `.gitignore` so session archives aren't tracked. (`v0.4.0` no longer writes `.opencode-serve.pid`; managed worktrees, file leases, and archive locks live under the repository's `.git` directory and are never tracked. Legacy `.opencode-serve.pid` entries are still cleaned by `uninstall.py`.)
 
 **Restart Antigravity after setup to load the MCP server, companion plugin, and standalone skill.**
 
@@ -199,7 +199,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 chmod +x uninstall.sh && ./uninstall.sh
 ```
 
-By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json` (reverting its `timeoutSeconds` setting as well), deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, deletes the standalone skill at `~/.gemini/config/skills/opencode-delegation/`, deletes the persisted delegator state file at `~/.gemini/config/agy-opencode-state.json`, and deletes Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved. Hidden overrides (`--config-path`, `--plugin-dir`, `--skill-dir`, `--state-file`, `--mcp-cache-dir`) are available for isolated uninstalls and tests.
+By default the uninstaller removes the MCP server registration from `~/.gemini/config/mcp_config.json` (reverting its `timeoutSeconds` setting as well), deletes the companion plugin at `~/.gemini/config/plugins/opencode-delegation/`, deletes the standalone skill at `~/.gemini/config/skills/opencode-delegation/`, deletes the persisted delegator state file at `~/.gemini/config/agy-opencode-state.json`, and deletes Antigravity's cached MCP schema directory at `~/.gemini/antigravity/mcp/agy-opencode-delegation/`. An existing MCP configuration is backed up before it is modified, and all other top-level keys and `mcpServers` entries are preserved. Owner manifests under `~/.gemini/run/agy-opencode/` are removed by the MCP server on clean shutdown; if the server exited uncleanly, run `agy-opencode disable` before uninstalling to reap stale manifests and their orphaned `opencode serve` daemons. Hidden overrides (`--config-path`, `--plugin-dir`, `--skill-dir`, `--state-file`, `--mcp-cache-dir`) are available for isolated uninstalls and tests.
 
 Options:
 - `--dry-run`: preview removals without writing files (no backups, deletions, or directory creation).
@@ -260,7 +260,8 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `DELEGATION_WRAPUP_RESERVE_S` | `90` | Minimum seconds reserved before the hard deadline when earlier than `fraction * wall_clock_s` (reserve capped at 25%). |
 | `DELEGATION_WORKER_SHELL` | `auto` | Shell dialect guidance in worker prompts (`auto` detects PowerShell 5.1 on Windows vs POSIX, or force `powershell`/`posix`). |
 | `DELEGATION_ARCHIVE_DIR` | `.agents` | Root directory for automatic markdown session/discovery archives. |
-| `DELEGATION_PID_DIR` | working dir | Directory for the `.opencode-serve.pid` orphan-cleanup lockfile. |
+| `DELEGATION_PID_DIR` | working dir | Legacy `.opencode-serve.pid` path retained for CLI `status`/`disable` and uninstall compatibility (`v0.4.0` no longer writes this file). |
+| `DELEGATION_RUNTIME_DIR` | `~/.gemini/run/agy-opencode` | Directory for owner-scoped `mcp-<pid>.json` daemon manifests shared by pooled daemons and CLI cleanup. |
 | `DELEGATION_MAX_DAEMONS` | `8` | Maximum pooled `opencode serve` processes (one per canonical repo root); idle daemons are evicted when capacity is reached. |
 | `DELEGATION_DAEMON_IDLE_TTL_S` | `1800` | Idle seconds before an unreferenced pooled daemon is evicted (`0` disables TTL eviction). |
 | `DELEGATION_MAX_CONCURRENT_WORKERS` | `8` | Maximum background swarm workers running at once; excess `delegate_spawn` calls queue in `state="queued"`. |
