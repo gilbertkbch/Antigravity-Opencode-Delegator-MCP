@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import os
 import re
@@ -44,6 +45,8 @@ def verify_lock_path(
     return common_dir / f"{VERIFY_LOCK_PREFIX}{digest}.lock"
 
 LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_GIT_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?")
+_PATH_FORMAT_MIN_VERSION = (2, 31)
 _HASH_CHUNK_BYTES = 1024 * 1024
 
 
@@ -96,17 +99,47 @@ async def resolve_git_root(directory: Path) -> Path:
     return await asyncio.to_thread(resolve_git_root_sync, directory)
 
 
-def resolve_git_common_dir_sync(directory: Path) -> Path:
-    """Resolve the absolute shared `git-common-dir` for `directory` (main repo and worktrees)."""
-    target = directory.resolve()
-    if not target.is_dir():
-        raise GitError(f"Directory does not exist: {target}")
+def _parse_git_version(raw: str) -> tuple[int, int] | None:
+    """Parse `(major, minor)` from `git --version` output, or None if unrecognized."""
+    match = _GIT_VERSION_RE.search(raw)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+@functools.lru_cache(maxsize=1)
+def _git_supports_path_format_absolute() -> bool:
+    """Return True when the installed `git` supports `rev-parse --path-format=absolute` (>= 2.31)."""
+    kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "timeout": 5,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(["git", "--version"], **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if res.returncode != 0:
+        return False
+    version = _parse_git_version(res.stdout.decode("utf-8", errors="replace"))
+    return version is not None and version >= _PATH_FORMAT_MIN_VERSION
+
+
+def _resolve_git_common_dir_post_231(target: Path) -> Path | None:
+    """Resolve `git-common-dir` using `--path-format=absolute` (introduced in Git 2.31)."""
     res = _run_git(target, ["rev-parse", "--path-format=absolute", "--git-common-dir"], check=False)
-    if res.returncode == 0:
-        raw = res.stdout.decode("utf-8", errors="replace").strip()
-        if raw:
-            return Path(raw).resolve()
-    # Fallback for older git versions without --path-format=absolute.
+    if res.returncode != 0:
+        return None
+    raw = res.stdout.decode("utf-8", errors="replace").strip()
+    if not raw or "\n" in raw or raw.startswith("--path-format="):
+        return None
+    return Path(raw).resolve()
+
+
+def _resolve_git_common_dir_pre_231(target: Path) -> Path:
+    """Resolve `git-common-dir` for Git < 2.31 without `--path-format=absolute`."""
     res = _run_git(target, ["rev-parse", "--git-common-dir"], check=False)
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
@@ -118,6 +151,18 @@ def resolve_git_common_dir_sync(directory: Path) -> Path:
     if not common.is_absolute():
         common = target / common
     return common.resolve()
+
+
+def resolve_git_common_dir_sync(directory: Path) -> Path:
+    """Resolve the absolute shared `git-common-dir` for `directory` (main repo and worktrees)."""
+    target = directory.resolve()
+    if not target.is_dir():
+        raise GitError(f"Directory does not exist: {target}")
+    if _git_supports_path_format_absolute():
+        resolved = _resolve_git_common_dir_post_231(target)
+        if resolved is not None:
+            return resolved
+    return _resolve_git_common_dir_pre_231(target)
 
 
 async def resolve_git_common_dir(directory: Path) -> Path:

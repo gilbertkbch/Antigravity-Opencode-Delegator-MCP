@@ -183,6 +183,8 @@ Example: `./setup.sh --dev --target-repo /path/to/target-repo`
 
 **Restart Antigravity after setup to load the MCP server, companion plugin, and standalone skill.**
 
+> **Upgrading from `v0.3.0`:** `git pull` alone updates the Python package (editable install picks up the new modules), but the installed companion plugin (`~/.gemini/config/plugins/opencode-delegation/`, now including `agents/opencode-worker.md`) and standalone skill live outside the repo and must be refreshed by rerunning the installer with `--force` (for example `./setup.sh --force`; repeat any previous `--timeout-seconds` / `--target-repo` flags). `--force` backs up the replaced plugin/skill directories automatically. Restart Antigravity afterwards.
+
 ---
 
 ## Uninstalling

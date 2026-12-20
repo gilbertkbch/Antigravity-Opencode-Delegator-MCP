@@ -167,6 +167,66 @@ async def test_resolve_canonical_repo_root_maps_worktrees_to_main_repo(tmp_path:
     assert resolve_canonical_repo_root_sync(plain) == plain.resolve()
 
 
+def test_resolve_git_common_dir_handles_git_229_and_231(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agy_opencode_mcp.util.git as git_mod
+
+    repo = _init_repo(tmp_path / "repo")
+    expected = (repo / ".git").resolve()
+
+    assert git_mod._parse_git_version("git version 2.29.2.windows.2") == (2, 29)
+    assert git_mod._parse_git_version("git version 2.31.0") == (2, 31)
+    assert git_mod._parse_git_version("unknown output") is None
+
+    # Simulate Git 2.29: --path-format=absolute must not be invoked.
+    calls_229: list[list[str]] = []
+
+    def fake_run_229(repo_root: Path, args: list[str], *, check: bool = True):
+        del repo_root, check
+        calls_229.append(list(args))
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=b".git\n", stderr=b"")
+
+    monkeypatch.setattr(git_mod, "_git_supports_path_format_absolute", lambda: False)
+    monkeypatch.setattr(git_mod, "_run_git", fake_run_229)
+    assert resolve_git_common_dir_sync(repo) == expected
+    assert calls_229 == [["rev-parse", "--git-common-dir"]]
+
+    # Simulate Git 2.31+: uses --path-format=absolute directly.
+    calls_231: list[list[str]] = []
+
+    def fake_run_231(repo_root: Path, args: list[str], *, check: bool = True):
+        del repo_root, check
+        calls_231.append(list(args))
+        return subprocess.CompletedProcess(
+            args=args, returncode=0, stdout=(str(expected) + "\n").encode("utf-8"), stderr=b""
+        )
+
+    monkeypatch.setattr(git_mod, "_git_supports_path_format_absolute", lambda: True)
+    monkeypatch.setattr(git_mod, "_run_git", fake_run_231)
+    assert resolve_git_common_dir_sync(repo) == expected
+    assert calls_231 == [["rev-parse", "--path-format=absolute", "--git-common-dir"]]
+
+    # Defense in depth: if a shim echoes --path-format=absolute with exit code 0, fall back.
+    calls_echo: list[list[str]] = []
+
+    def fake_run_echo(repo_root: Path, args: list[str], *, check: bool = True):
+        del repo_root, check
+        calls_echo.append(list(args))
+        if "--path-format=absolute" in args:
+            return subprocess.CompletedProcess(
+                args=args, returncode=0, stdout=b"--path-format=absolute\n.git\n", stderr=b""
+            )
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=b".git\n", stderr=b"")
+
+    monkeypatch.setattr(git_mod, "_run_git", fake_run_echo)
+    assert resolve_git_common_dir_sync(repo) == expected
+    assert calls_echo == [
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ["rev-parse", "--git-common-dir"],
+    ]
+
+
 @pytest.mark.asyncio
 async def test_pool_worktree_and_main_share_daemon_and_repos_stay_isolated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
