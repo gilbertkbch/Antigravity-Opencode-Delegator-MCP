@@ -666,7 +666,7 @@ class DelegationService:
 
     async def server_control(
         self,
-        action: Literal["status", "restart", "abort", "enable", "disable"],
+        action: Literal["status", "restart_daemon", "abort", "enable", "disable"],
         *,
         session_id: str | None = None,
         directory: str | None = None,
@@ -682,7 +682,7 @@ class DelegationService:
 
         if action == "status":
             outcome = await self._control_status(target_dir, session_disabled=session_disabled)
-        elif action == "restart":
+        elif action == "restart_daemon":
             outcome = await self._control_restart(target_dir)
         elif action == "abort":
             outcome = await self._control_abort(session_id, target_dir)

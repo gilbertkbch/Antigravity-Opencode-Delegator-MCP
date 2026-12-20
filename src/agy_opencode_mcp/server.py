@@ -331,7 +331,7 @@ class _ToolToggleController:
     async def handle_control(
         self,
         service: DelegationService,
-        action: Literal["status", "restart", "abort", "enable", "disable"],
+        action: Literal["status", "restart_daemon", "abort", "enable", "disable"],
         *,
         session_id: str | None = None,
         directory: str | None = None,
@@ -418,8 +418,8 @@ def _server_control_spec(fn: Callable[..., Any]) -> ToolSpec:
             "name": "opencode_server_control",
             "title": "Control OpenCode Daemon",
             "description": (
-                "Inspect daemon health/status ('status'), force a restart ('restart'), abort a turn ('abort'), "
-                "or turn delegation tools on/off ('enable'/'disable'). For disable, `scope='session'` "
+                "Inspect daemon health/status ('status'), force a restart of the OpenCode daemon ('restart_daemon'), "
+                "abort a turn ('abort'), or turn delegation tools on/off ('enable'/'disable'). For disable, `scope='session'` "
                 "(default) affects only this MCP process, while `scope='global'` persists the toggle for all "
                 "sibling MCP processes."
             ),
@@ -641,7 +641,7 @@ def create_server(config: ServerConfig | None = None) -> MCPServer:
             return _tool_result({"error": str(exc)}, is_error=True)
 
     async def opencode_server_control(
-        action: Literal["status", "restart", "abort", "enable", "disable"] = "status",
+        action: Literal["status", "restart_daemon", "abort", "enable", "disable"] = "status",
         session_id: str | None = None,
         directory: str | None = None,
         scope: Literal["session", "global"] = "session",

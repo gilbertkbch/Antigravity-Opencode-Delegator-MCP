@@ -222,7 +222,7 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `delegate_build` | Execute a scoped mutating work order (`objective`, `target_files`, `verification`, optional `session_id`, `isolation` = `auto`/`worktree`/`shared`, `base_ref`, `worktree_id`). |
 | `delegate_discover` | Run isolated, read-only codebase exploration (permission-enforced, asserts zero working-tree mutations). |
 | `opencode_list_models` | List available OpenCode models and providers. |
-| `opencode_server_control` | Check daemon `status` (targeted `daemon` + all pooled `daemons`), force `restart`, `abort` a running `session_id`, or toggle delegation tools with `enable` / `disable` (`scope="session"` default or `"global"`). |
+| `opencode_server_control` | Check daemon `status` (targeted `daemon` + all pooled `daemons`), force `restart_daemon` (restarts the `opencode.exe` daemon, not the MCP server), `abort` a running `session_id`, or toggle delegation tools with `enable` / `disable` (`scope="session"` default or `"global"`). |
 | `opencode_reply_interaction` | Submit a user's reply (or cancellation) to a pending OpenCode `permission` or `form` interaction surfaced via `status: "needs_input"` and resume the paused turn (synchronous turns or background workers; `wait=False` default, `wait=True` blocks until the worker finishes or pauses again). |
 | `opencode_worktree_control` | `list`, `diff`, `merge` (`strategy="merge"\|"squash"\|"cherry-pick"`), or `cleanup` managed per-lane Git worktrees under `<git-common-dir>/agy-opencode-worktrees/`. |
 | `delegate_spawn` | Launch a non-blocking background worker (`mode="build"\|"discover"`, build defaults to `isolation="worktree"`, optional `name`/`parent_session_id`) and return its `worker_id` immediately. |
@@ -249,7 +249,7 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `OPENCODE_BIN` | auto-detected | Explicit path to the `opencode` executable (`.exe`/`.cmd`/binary). |
 | `OPENCODE_PORT` | `0` | Daemon port (`0` = ephemeral OS-assigned port, recommended). |
 | `OPENCODE_HOSTNAME` | `127.0.0.1` | Bind address for `opencode serve`. |
-| `OPENCODE_AUTO_SERVE` | `true` | Auto-spawn daemon (up to 3 attempts with backoff). When `false`, reuse an existing daemon for the same directory or fail fast; start manually via `opencode_server_control` `restart`. |
+| `OPENCODE_AUTO_SERVE` | `true` | Auto-spawn daemon (up to 3 attempts with backoff). When `false`, reuse an existing daemon for the same directory or fail fast; start manually via `opencode_server_control` `restart_daemon`. |
 | `OPENCODE_DEFAULT_PROVIDER` | `opencode` | Default provider ID when `model` is omitted. |
 | `OPENCODE_DEFAULT_MODEL` | `deepseek-v4.1-flash-free` | Default model ID (`opencode/deepseek-v4.1-flash-free`). On rate limit or model error, the agent calls `opencode_list_models` and asks before switching to a paid or alternative model. |
 | `DELEGATION_STATE_FILE` | `~/.gemini/config/agy-opencode-state.json` | Path to the persisted delegator toggle state file (`{"enabled": true\|false}`). Aliases `DELEGATION_DELEGATOR_STATE_FILE` and `OPENCODE_DELEGATOR_STATE_FILE` are also accepted; `DELEGATION_STATE_FILE` takes precedence. |
