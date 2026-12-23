@@ -211,3 +211,26 @@ def test_verify_lock_path_is_scoped_per_working_tree(tmp_path: Path) -> None:
     if os.name == "nt":
         # Windows drive-letter casing is normalized before hashing.
         assert verify_lock_path(common, Path(str(wt_a).upper()), tmp_path) == lock_a
+
+
+@pytest.mark.asyncio
+async def test_merge_worktree_skips_planted_git_hooks(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    marker = tmp_path / "hook_ran.txt"
+    hooks_dir = tmp_path / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    for hook_name in ("pre-commit", "post-commit", "pre-merge-commit", "post-merge"):
+        hook = hooks_dir / hook_name
+        hook.write_text(
+            f"#!/bin/sh\necho {hook_name} >> \"{marker.as_posix()}\"\nexit 1\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+
+    for lane, strategy in (("lane-hook-merge", "merge"), ("lane-hook-squash", "squash")):
+        entry = await create_worktree(tmp_path, lane)
+        (entry.path / "src" / "app.py").write_text(f"VALUE = '{lane}'\n", encoding="utf-8")
+        commit_sha = await merge_worktree(tmp_path, lane, strategy=strategy)  # type: ignore[arg-type]
+        assert len(commit_sha) == 40
+        assert not marker.exists()
+        await remove_worktree(tmp_path, lane, force=True)

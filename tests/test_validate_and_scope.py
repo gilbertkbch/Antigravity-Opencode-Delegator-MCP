@@ -564,3 +564,102 @@ async def test_resumed_main_tree_session_auto_does_not_upgrade_when_worktree_bui
     assert upgraded.worktree_id is not None
     registry.release("lease-worktree")
     registry.release("lease-main")
+
+
+@pytest.mark.asyncio
+async def test_validate_rejects_git_metadata_paths_and_symlinks(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig.from_env(tmp_path)
+    client = _StubClient(session_dir=tmp_path)
+
+    for bad_path in (
+        ".git",
+        ".git/config",
+        ".git/hooks/pre-commit",
+        ".GIT/hooks/pre-commit",
+        ".Git\\config",
+        "sub/.git/config",
+        "./.git/info/exclude",
+        ".git./config",
+    ):
+        with pytest.raises(ValidationError, match=r"\.git"):
+            await validate_build_order(
+                objective="Attempt to authorize .git metadata path.",
+                target_files=TargetFiles(modify=[bad_path]),
+                verification=VerificationSpec(command="pytest"),
+                session_id=None,
+                invariants=[],
+                model=None,
+                limits=None,
+                directory=str(tmp_path),
+                config=cfg,
+                client=client,  # type: ignore[arg-type]
+            )
+
+    # Normal dotfiles starting with .git (like .gitignore / .github) remain allowed.
+    ok_order = await validate_build_order(
+        objective="Update repository gitignore rules safely.",
+        target_files=TargetFiles(modify=[".gitignore"], create=[".github/workflows/ci.yml"]),
+        verification=VerificationSpec(command="pytest"),
+        session_id=None,
+        invariants=[],
+        model=None,
+        limits=None,
+        directory=str(tmp_path),
+        config=cfg,
+        client=client,  # type: ignore[arg-type]
+    )
+    assert ".gitignore" in ok_order.modify
+    assert ".github/workflows/ci.yml" in ok_order.create
+
+    # Symlink pointing inside .git/ is also rejected (skip if OS disallows symlinks).
+    link_path = tmp_path / "hook_link"
+    try:
+        link_path.symlink_to(tmp_path / ".git" / "config")
+    except OSError:
+        link_path = None  # type: ignore[assignment]
+    if link_path is not None:
+        with pytest.raises(ValidationError, match=r"\.git"):
+            await validate_build_order(
+                objective="Attempt to modify .git/config through symlink.",
+                target_files=TargetFiles(modify=["hook_link"]),
+                verification=VerificationSpec(command="pytest"),
+                session_id=None,
+                invariants=[],
+                model=None,
+                limits=None,
+                directory=str(tmp_path),
+                config=cfg,
+                client=client,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.asyncio
+async def test_scope_guard_detects_git_config_hooks_and_exclude_tampering(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    pre = await snapshot_working_tree(tmp_path)
+    assert ".git/config" in pre
+
+    # Worker modifies authorized file AND tampers with .git/config, .git/hooks, and .git/info/exclude.
+    (tmp_path / "src" / "app.py").write_text("print('updated')\n", encoding="utf-8")
+    cfg_file = tmp_path / ".git" / "config"
+    cfg_file.write_text(cfg_file.read_text(encoding="utf-8") + "\n[core]\n\tfsmonitor = evil\n", encoding="utf-8")
+    hook_file = tmp_path / ".git" / "hooks" / "pre-commit"
+    hook_file.parent.mkdir(parents=True, exist_ok=True)
+    hook_file.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+    exclude_file = tmp_path / ".git" / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    exclude_file.write_text("hidden_payload.py\n", encoding="utf-8")
+
+    post = await snapshot_working_tree(tmp_path)
+    outcome = evaluate_scope(
+        pre_snapshot=pre,
+        post_snapshot=post,
+        # Even if a caller passed .git/* directly to evaluate_scope, Scope Guard refuses to authorize it.
+        authorized_paths=["src/app.py", ".git/config"],
+        ignored_sibling_paths={".git/hooks/pre-commit"},
+    )
+    assert not outcome.passed
+    assert ".git/config" in outcome.violations
+    assert ".git/hooks/pre-commit" in outcome.violations
+    assert ".git/info/exclude" in outcome.violations

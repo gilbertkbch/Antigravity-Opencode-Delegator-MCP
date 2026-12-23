@@ -17,6 +17,7 @@ from ..util.git import (
     WORKTREE_BRANCH_PREFIX,
     GitError,
     generate_lane_id,
+    has_git_path_segment,
     is_git_ignored,
     normalize_rel_path,
     resolve_canonical_repo_root,
@@ -106,10 +107,17 @@ def _validate_single_path(repo_root: Path, raw_path: str) -> str:
     if not normalized or normalized == ".":
         raise ValidationError(f"Invalid target file path: {raw_path!r}")
 
+    if has_git_path_segment(posix.parts) or has_git_path_segment(PurePosixPath(normalized).parts):
+        raise ValidationError(f"Target file path cannot reference '.git' metadata: {raw_path!r}")
+
     resolved_root = repo_root.resolve()
     candidate = (resolved_root / normalized).resolve()
     if not candidate.is_relative_to(resolved_root):
         raise ValidationError(f"Target file escapes repository root (possible symlink escape): {raw_path!r}")
+    if has_git_path_segment(candidate.relative_to(resolved_root).parts):
+        raise ValidationError(
+            f"Target file resolves inside '.git' metadata (possible symlink into .git): {raw_path!r}"
+        )
 
     return normalized
 

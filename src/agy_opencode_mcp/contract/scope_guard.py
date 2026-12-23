@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
-from ..util.git import normalize_rel_path
+from ..util.git import has_git_path_segment, normalize_rel_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,8 +34,20 @@ def evaluate_scope(
     pre-dirty files are caught). Paths in `ignored_sibling_paths` (files leased by concurrent
     sibling builds in the shared tree) are excluded from both `files_changed` and `violations`.
     """
-    auth = {normalize_rel_path(p) for p in authorized_paths}
-    ignored = {normalize_rel_path(p) for p in ignored_sibling_paths if p and p.strip()}
+    auth = {
+        norm
+        for p in authorized_paths
+        if p and p.strip()
+        and (norm := normalize_rel_path(p))
+        and not has_git_path_segment(PurePosixPath(norm).parts)
+    }
+    ignored = {
+        norm
+        for p in ignored_sibling_paths
+        if p and p.strip()
+        and (norm := normalize_rel_path(p))
+        and not has_git_path_segment(PurePosixPath(norm).parts)
+    }
     keys = set(pre_snapshot) | set(post_snapshot)
     changed_all = sorted(path for path in keys if pre_snapshot.get(path) != post_snapshot.get(path))
     changed = [path for path in changed_all if path not in ignored]

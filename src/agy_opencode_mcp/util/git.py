@@ -10,7 +10,7 @@ import re
 import secrets
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -48,6 +48,13 @@ LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _GIT_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?")
 _PATH_FORMAT_MIN_VERSION = (2, 31)
 _HASH_CHUNK_BYTES = 1024 * 1024
+_DISABLED_HOOKS_PATH = r"\\.\NUL" if os.name == "nt" else "/dev/null"
+_SAFE_GIT_CONFIG_ARGS: tuple[str, ...] = (
+    "-c",
+    f"core.hooksPath={_DISABLED_HOOKS_PATH}",
+    "-c",
+    "core.fsmonitor=false",
+)
 
 
 class GitError(RuntimeError):
@@ -62,6 +69,11 @@ def normalize_rel_path(raw: str) -> str:
     return str(PurePosixPath(cleaned))
 
 
+def has_git_path_segment(parts: Iterable[str]) -> bool:
+    """Return True if any path segment names `.git` (case-insensitive, including NTFS dot/space aliases)."""
+    return any(part.rstrip(". ").lower() == ".git" for part in parts)
+
+
 def _run_git(repo_root: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     kwargs: dict[str, object] = {
         "cwd": str(repo_root),
@@ -71,7 +83,7 @@ def _run_git(repo_root: Path, args: list[str], *, check: bool = True) -> subproc
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(["git", *args], **kwargs)
+    res = subprocess.run(["git", *_SAFE_GIT_CONFIG_ARGS, *args], **kwargs)
     if check and res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         raise GitError(f"git {' '.join(args)} failed: {err}")
@@ -235,6 +247,28 @@ def parse_porcelain_z(raw: bytes) -> set[str]:
     return paths
 
 
+def _hash_file_path(path: Path) -> str:
+    """Hash a regular file's bytes or a symlink's target as `sha256:...` or `<MISSING>`."""
+    try:
+        if path.is_symlink():
+            target = os.readlink(path)
+            return "sha256:symlink:" + hashlib.sha256(
+                target.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()
+        if not path.is_file():
+            return MISSING_HASH
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(_HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return "sha256:" + digest.hexdigest()
+    except OSError:
+        return MISSING_HASH
+
+
 def _hash_working_tree_file(repo_root: Path, rel_path: str) -> str:
     """Hash one working-tree path as `sha256:<hex>` or `<MISSING>` when absent/unreadable."""
     candidate = repo_root / rel_path
@@ -245,18 +279,87 @@ def _hash_working_tree_file(repo_root: Path, rel_path: str) -> str:
         if candidate.is_symlink():
             target = os.readlink(candidate)
             return "sha256:" + hashlib.sha256(target.encode("utf-8", errors="surrogatepass")).hexdigest()
-        if not resolved.is_file():
-            return MISSING_HASH
-        digest = hashlib.sha256()
-        with resolved.open("rb") as handle:
-            while True:
-                chunk = handle.read(_HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        return "sha256:" + digest.hexdigest()
+        return _hash_file_path(resolved)
     except OSError:
         return MISSING_HASH
+
+
+def _resolve_git_dirs_for_snapshot(root: Path) -> tuple[Path | None, Path | None]:
+    """Return `(git_dir, common_dir)` for `root`, falling back to `<root>/.git` if needed."""
+    res = _run_git(root, ["rev-parse", "--git-dir", "--git-common-dir"], check=False)
+    if res.returncode != 0:
+        dot_git = root / ".git"
+        if dot_git.is_dir():
+            resolved = dot_git.resolve()
+            return resolved, resolved
+        return None, None
+    lines = [
+        line.strip()
+        for line in res.stdout.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+    if len(lines) < 2:
+        return None, None
+
+    def _abs(raw: str) -> Path:
+        candidate = Path(raw)
+        return (candidate if candidate.is_absolute() else (root / candidate)).resolve()
+
+    return _abs(lines[0]), _abs(lines[1])
+
+
+def _collect_hooks_snapshot(hooks_dir: Path, key_prefix: str, out: dict[str, str]) -> None:
+    """Hash every file and symlink under `hooks_dir` without traversing symlinked directories."""
+    if hooks_dir.is_symlink():
+        out[key_prefix] = _hash_file_path(hooks_dir)
+        return
+    if not hooks_dir.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(hooks_dir, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = cur / dname
+            if dpath.is_symlink():
+                rel = dpath.relative_to(hooks_dir).as_posix()
+                out[f"{key_prefix}/{rel}"] = _hash_file_path(dpath)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fpath = cur / fname
+            rel = fpath.relative_to(hooks_dir).as_posix()
+            out[f"{key_prefix}/{rel}"] = _hash_file_path(fpath)
+
+
+def _snapshot_git_metadata(root: Path) -> dict[str, str]:
+    """Hash security-sensitive `.git` metadata (config, hooks, info/exclude) to detect tampering."""
+    out: dict[str, str] = {}
+    dot_git = root / ".git"
+    if dot_git.is_symlink() or dot_git.is_file():
+        out[".git"] = _hash_file_path(dot_git)
+
+    git_dir, common_dir = _resolve_git_dirs_for_snapshot(root)
+    if common_dir is not None:
+        for rel_parts, key in (
+            (("config",), ".git/config"),
+            (("config.worktree",), ".git/config.worktree"),
+            (("info", "exclude"), ".git/info/exclude"),
+        ):
+            candidate = common_dir.joinpath(*rel_parts)
+            if candidate.is_symlink() or candidate.is_file():
+                out[key] = _hash_file_path(candidate)
+        _collect_hooks_snapshot(common_dir / "hooks", ".git/hooks", out)
+
+    if git_dir is not None and git_dir != common_dir:
+        wt_cfg = git_dir / "config.worktree"
+        if wt_cfg.is_symlink() or wt_cfg.is_file():
+            out[".git/worktree/config.worktree"] = _hash_file_path(wt_cfg)
+        _collect_hooks_snapshot(git_dir / "hooks", ".git/worktree/hooks", out)
+
+    return out
 
 
 def _normalize_exclude_prefixes(exclude_prefixes: Sequence[str] | None) -> tuple[str, ...]:
@@ -298,11 +401,13 @@ def snapshot_working_tree_sync(
                 changed.add(normalize_rel_path(chunk.decode("utf-8", errors="replace")))
 
     prefixes = _normalize_exclude_prefixes(exclude_prefixes)
-    return {
+    snapshot = {
         path: _hash_working_tree_file(root, path)
         for path in sorted(changed)
         if not _is_excluded_path(path, prefixes)
     }
+    snapshot.update(_snapshot_git_metadata(root))
+    return snapshot
 
 
 async def snapshot_working_tree(
@@ -572,7 +677,7 @@ def _auto_commit_worktree(worktree_path: Path, lane: str) -> None:
         raise GitError(f"git add -A failed in worktree lane {lane!r}: {_stderr_text(add_res)}")
     commit_res = _run_git(
         worktree_path,
-        ["commit", "-m", f"Worktree lane {lane} snapshot"],
+        ["commit", "--no-verify", "-m", f"Worktree lane {lane} snapshot"],
         check=False,
     )
     if commit_res.returncode != 0:
@@ -628,7 +733,11 @@ def merge_worktree_sync(
             raise GitError(f"Worktree lane {lane!r} has no changes to merge.")
 
         if strategy == "merge":
-            res = _run_git(canonical, ["merge", "--no-ff", "-m", f"Merge worktree lane {lane}", branch], check=False)
+            res = _run_git(
+                canonical,
+                ["merge", "--no-ff", "--no-verify", "-m", f"Merge worktree lane {lane}", branch],
+                check=False,
+            )
             if res.returncode != 0:
                 conflicts = _conflicted_files(canonical)
                 _run_git(canonical, ["merge", "--abort"], check=False)
@@ -644,7 +753,11 @@ def merge_worktree_sync(
             staged = _run_git(canonical, ["diff", "--cached", "--quiet"], check=False)
             if staged.returncode == 0:
                 raise GitError(f"Worktree lane {lane!r} has no changes to merge.")
-            commit_res = _run_git(canonical, ["commit", "-m", f"Squash worktree lane {lane}"], check=False)
+            commit_res = _run_git(
+                canonical,
+                ["commit", "--no-verify", "-m", f"Squash worktree lane {lane}"],
+                check=False,
+            )
             if commit_res.returncode != 0:
                 _run_git(canonical, ["reset", "--merge"], check=False)
                 raise GitError(f"git commit failed after squash of lane {lane!r}: {_stderr_text(commit_res)}")
