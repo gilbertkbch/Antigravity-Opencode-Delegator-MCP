@@ -234,3 +234,91 @@ async def test_merge_worktree_skips_planted_git_hooks(tmp_path: Path) -> None:
         assert len(commit_sha) == 40
         assert not marker.exists()
         await remove_worktree(tmp_path, lane, force=True)
+
+
+def test_run_git_uses_ephemeral_hooks_dir_for_filter_capable_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agy_opencode_mcp.util.git as git_mod
+
+    observed: list[tuple[list[str], str, bool]] = []
+
+    def _extract_hooks_path(cmd: list[str]) -> str:
+        for idx, token in enumerate(cmd[:-1]):
+            if token == "-c" and cmd[idx + 1].startswith("core.hooksPath="):
+                return cmd[idx + 1].split("=", 1)[1]
+        raise AssertionError(f"Missing core.hooksPath override in {cmd!r}")
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        del kwargs
+        hooks_path = _extract_hooks_path(cmd)
+        hp = Path(hooks_path)
+        exists_during = hp.is_dir()
+        if exists_during:
+            assert list(hp.iterdir()) == []
+            assert not hp.is_relative_to(tmp_path.resolve())
+            assert "\\" not in hooks_path
+            # Simulate git-lfs writing its hook stubs into core.hooksPath during filter-process.
+            for hook_name in ("post-checkout", "post-commit", "post-merge", "pre-push"):
+                (hp / hook_name).write_text("#!/bin/sh\n", encoding="utf-8")
+        observed.append((list(cmd), hooks_path, exists_during))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Filter-capable / checkout / mutating commands get distinct ephemeral empty dirs, deleted after exit.
+    filter_cmds = [
+        ["worktree", "add", "-b", "agy-oc/lane-lfs", str(tmp_path / "wt"), "HEAD"],
+        ["add", "-A"],
+        ["commit", "--no-verify", "-m", "snapshot"],
+        ["merge", "--no-ff", "--no-verify", "agy-oc/lane-lfs"],
+        ["cherry-pick", "abc..def"],
+        ["reset", "--merge"],
+        ["status", "--porcelain"],
+        ["diff", "--name-only", "-z", "HEAD"],
+    ]
+    for args in filter_cmds:
+        git_mod._run_git(tmp_path, args)
+
+    seen_dirs: set[str] = set()
+    for cmd, hooks_path, exists_during in observed:
+        assert "core.fsmonitor=false" in cmd
+        assert exists_during is True
+        assert not Path(hooks_path).exists()
+        seen_dirs.add(hooks_path)
+    assert len(seen_dirs) == len(filter_cmds)
+    assert not (tmp_path / "dev" / "null").exists()
+
+    # Pure plumbing commands keep the null-device override without creating a temp dir.
+    observed.clear()
+    plumbing_cmds = [
+        ["rev-parse", "--verify", "HEAD"],
+        ["check-ignore", "-q", "--", "src/app.py"],
+        ["worktree", "list", "--porcelain"],
+        ["worktree", "remove", str(tmp_path / "wt")],
+        ["worktree", "prune"],
+        ["branch", "-d", "agy-oc/lane-lfs"],
+    ]
+    for args in plumbing_cmds:
+        git_mod._run_git(tmp_path, args)
+
+    for cmd, hooks_path, exists_during in observed:
+        assert "core.fsmonitor=false" in cmd
+        assert hooks_path == git_mod._DISABLED_HOOKS_PATH
+        assert exists_during is False
+
+    # Ephemeral directory is still cleaned up when subprocess.run raises TimeoutExpired.
+    timeout_hooks_paths: list[str] = []
+
+    def fake_timeout(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        del kwargs
+        hp = _extract_hooks_path(cmd)
+        timeout_hooks_paths.append(hp)
+        assert Path(hp).is_dir()
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+
+    monkeypatch.setattr(subprocess, "run", fake_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        git_mod._run_git(tmp_path, ["worktree", "add", "-b", "b", str(tmp_path / "wt2"), "HEAD"])
+    assert len(timeout_hooks_paths) == 1
+    assert not Path(timeout_hooks_paths[0]).exists()

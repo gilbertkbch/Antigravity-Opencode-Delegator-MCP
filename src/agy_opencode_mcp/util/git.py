@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import os
 import re
 import secrets
 import subprocess
+import tempfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -49,12 +51,41 @@ _GIT_VERSION_RE = re.compile(r"\b(\d+)\.(\d+)(?:\.(\d+))?")
 _PATH_FORMAT_MIN_VERSION = (2, 31)
 _HASH_CHUNK_BYTES = 1024 * 1024
 _DISABLED_HOOKS_PATH = r"\\.\NUL" if os.name == "nt" else "/dev/null"
-_SAFE_GIT_CONFIG_ARGS: tuple[str, ...] = (
-    "-c",
-    f"core.hooksPath={_DISABLED_HOOKS_PATH}",
-    "-c",
-    "core.fsmonitor=false",
+_FILTER_CAPABLE_GIT_SUBCOMMANDS = frozenset(
+    {"add", "checkout", "cherry-pick", "commit", "diff", "merge", "reset", "status"}
 )
+
+
+def _needs_ephemeral_hooks_dir(args: Sequence[str]) -> bool:
+    """Return True when a Git command can invoke clean/smudge filters (e.g. git-lfs)."""
+    if not args:
+        return False
+    cmd = args[0]
+    if cmd in _FILTER_CAPABLE_GIT_SUBCOMMANDS:
+        return True
+    return cmd == "worktree" and len(args) > 1 and args[1] == "add"
+
+
+def _safe_git_config_args(hooks_path: str) -> tuple[str, ...]:
+    return (
+        "-c",
+        f"core.hooksPath={hooks_path}",
+        "-c",
+        "core.fsmonitor=false",
+    )
+
+
+@contextlib.contextmanager
+def _hooks_path_for_git(args: Sequence[str]) -> Iterator[str]:
+    """Yield a fresh empty hooks directory for filter-capable Git commands, else the null device."""
+    if not _needs_ephemeral_hooks_dir(args):
+        yield _DISABLED_HOOKS_PATH
+        return
+    with tempfile.TemporaryDirectory(
+        prefix="agy-opencode-hooks-",
+        ignore_cleanup_errors=True,
+    ) as hooks_dir:
+        yield Path(hooks_dir).resolve().as_posix()
 
 
 class GitError(RuntimeError):
@@ -83,7 +114,9 @@ def _run_git(repo_root: Path, args: list[str], *, check: bool = True) -> subproc
     }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(["git", *_SAFE_GIT_CONFIG_ARGS, *args], **kwargs)
+    with _hooks_path_for_git(args) as hooks_path:
+        config_args = _safe_git_config_args(hooks_path)
+        res = subprocess.run(["git", *config_args, *args], **kwargs)
     if check and res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
         raise GitError(f"git {' '.join(args)} failed: {err}")
