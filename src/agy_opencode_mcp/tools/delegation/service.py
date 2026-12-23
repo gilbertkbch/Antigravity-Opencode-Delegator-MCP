@@ -330,7 +330,13 @@ class DelegationService:
         async def _finalize(
             build_order: ValidatedBuildOrder, turn: TurnOutcome
         ) -> tuple[DelegationResult, bool]:
-            return await finalize_build_turn(build_order, turn, archive_dir=self.config.archive_dir)
+            return await finalize_build_turn(
+                build_order,
+                turn,
+                archive_dir=self.config.archive_dir,
+                verify_allow_shell=self.config.verify_allow_shell,
+                verify_allowed_commands=self.config.verify_allowed_commands,
+            )
 
         def _transport_failure(build_order: ValidatedBuildOrder, summary: str) -> DelegationResult:
             return _build_failure_result(
@@ -1509,7 +1515,13 @@ class DelegationService:
         turn: TurnOutcome,
     ) -> tuple[DelegationResult | DiscoveryResult, bool]:
         if isinstance(order, ValidatedBuildOrder):
-            return await finalize_build_turn(order, turn, archive_dir=self.config.archive_dir)
+            return await finalize_build_turn(
+                order,
+                turn,
+                archive_dir=self.config.archive_dir,
+                verify_allow_shell=self.config.verify_allow_shell,
+                verify_allowed_commands=self.config.verify_allowed_commands,
+            )
         return await finalize_discover_turn(order, turn, archive_dir=self.config.archive_dir)
 
     def _format_transport_error(

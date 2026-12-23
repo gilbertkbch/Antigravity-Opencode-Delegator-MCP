@@ -15,6 +15,11 @@ from agy_opencode_mcp.session.archiver import (
 from agy_opencode_mcp.stream.sanitize import sanitize_text
 from agy_opencode_mcp.stream.token_guard import TokenGuard
 from agy_opencode_mcp.verify.runner import run_verification
+from agy_opencode_mcp.verify.command import (
+    VerificationCommandError,
+    parse_verification_command,
+    validate_windows_batch_args,
+)
 
 
 def test_sanitize_text_redacts_ephemeral_secrets_and_tokens() -> None:
@@ -143,6 +148,53 @@ async def test_verification_runner_executes_and_handles_timeout(tmp_path: Path) 
     timed_out = await run_verification(tmp_path, "python -c \"import time; time.sleep(5)\"", timeout_s=1)
     assert timed_out.exit_code == 124
     assert "timed out" in timed_out.output_tail
+
+
+@pytest.mark.asyncio
+async def test_verification_runner_blocks_shell_injection_sanitizes_env_and_kills_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for bad_cmd in (
+        "pytest && echo pwned",
+        "pytest; echo pwned",
+        "pytest | cat",
+        "pytest > out.txt",
+        "pytest $(whoami)",
+        'sh -c "echo pwned"',
+        "cmd /c echo pwned",
+        "powershell -Command Get-Process",
+        'env sh -c "echo pwned"',
+    ):
+        res = await run_verification(tmp_path, bad_cmd, timeout_s=5)
+        assert res.exit_code == 126
+        assert "rejected" in res.output_tail
+
+    assert parse_verification_command(
+        r'.\.venv\Scripts\python.exe -m pytest -k "a or b"',
+        posix=False,
+    ) == [r".\.venv\Scripts\python.exe", "-m", "pytest", "-k", "a or b"]
+
+    with pytest.raises(VerificationCommandError, match="metacharacter"):
+        validate_windows_batch_args(r"C:\npm.cmd", ["test", "&whoami"])
+
+    monkeypatch.setenv("OPENCODE_SECRET_TEST", "leaked_opencode")
+    monkeypatch.setenv("DELEGATION_SECRET_TEST", "leaked_delegation")
+    monkeypatch.setenv("CUSTOM_EPHEMERAL", "ephem_pw_12345")
+    env_check = await run_verification(
+        tmp_path,
+        "python -c \"import os; print(os.environ.get('OPENCODE_SECRET_TEST'), os.environ.get('DELEGATION_SECRET_TEST'), os.environ.get('CUSTOM_EPHEMERAL'))\"",
+        timeout_s=10,
+        extra_secrets=["ephem_pw_12345"],
+    )
+    assert env_check.exit_code == 0
+    assert env_check.output_tail == "None None None"
+
+    denied = await run_verification(tmp_path, "python -c \"print(1)\"", allowed_commands=("pytest",))
+    assert denied.exit_code == 126
+    allowed = await run_verification(tmp_path, "python -c \"print(1)\"", allowed_commands=("python",))
+    assert allowed.exit_code == 0
+    with pytest.raises(VerificationCommandError, match="cannot be enabled together"):
+        parse_verification_command("pytest", allow_shell=True, allowed_commands=("pytest",))
 
 
 @pytest.mark.asyncio

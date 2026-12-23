@@ -42,6 +42,13 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.lower() in _TRUTHY_VALUES
 
 
+def _env_csv_tuple(name: str) -> tuple[str, ...]:
+    raw = _env_value(name)
+    if raw is None:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True, slots=True)
 class ServerConfig:
     """Immutable configuration resolved from environment variables."""
@@ -68,6 +75,8 @@ class ServerConfig:
     max_daemons: int = 8
     daemon_idle_ttl_s: int = 1800
     max_concurrent_workers: int = 8
+    verify_allow_shell: bool = False
+    verify_allowed_commands: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, default_directory: Path | None = None) -> "ServerConfig":
@@ -112,6 +121,8 @@ class ServerConfig:
             max_daemons=max_daemons,
             daemon_idle_ttl_s=daemon_idle_ttl_s,
             max_concurrent_workers=max_concurrent_workers,
+            verify_allow_shell=_env_bool("DELEGATION_VERIFY_ALLOW_SHELL", False),
+            verify_allowed_commands=_env_csv_tuple("DELEGATION_VERIFY_ALLOWED_COMMANDS"),
         )
 
     @property

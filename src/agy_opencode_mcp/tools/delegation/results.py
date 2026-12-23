@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -293,6 +294,8 @@ async def finalize_build_turn(
     turn: TurnOutcome,
     *,
     archive_dir: str,
+    verify_allow_shell: bool = False,
+    verify_allowed_commands: Sequence[str] = (),
 ) -> tuple[DelegationResult, bool]:
     """Run verification, archival, and summary capping for a completed/stopped build turn."""
     terminal = _resolve_terminal_status(turn, fail_only_if_no_changes=True)
@@ -309,6 +312,9 @@ async def finalize_build_turn(
             timeout_s=order.verification.timeout_s,
             max_output_chars=order.limits.max_output_chars,
             lock_path=verify_lock,
+            allow_shell=verify_allow_shell,
+            allowed_commands=verify_allowed_commands,
+            extra_secrets=turn.secrets,
         )
         verification_elapsed_s = time.monotonic() - verify_started_at
         status = _resolve_verification_status(ver_result, wrapped_up=turn.wrapped_up)

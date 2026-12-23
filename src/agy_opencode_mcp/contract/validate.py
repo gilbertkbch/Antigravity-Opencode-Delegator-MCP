@@ -27,6 +27,7 @@ from ..util.git import (
     validate_lane_id,
 )
 from ..util.locks import FileLeaseRegistry
+from ..verify.command import VerificationCommandError, parse_verification_command
 from .models import LimitsSpec, ModelSpec, TargetFiles, VerificationSpec
 
 _SESSION_ID_RE = re.compile(r"^ses_[A-Za-z0-9_-]{6,}$")
@@ -261,8 +262,14 @@ async def validate_build_order(
     )
 
     cmd = verification.command.strip()
-    if not cmd:
-        raise ValidationError("verification.command must be non-empty for mutating work orders.")
+    try:
+        parse_verification_command(
+            verification.command,
+            allow_shell=config.verify_allow_shell,
+            allowed_commands=config.verify_allowed_commands,
+        )
+    except VerificationCommandError as exc:
+        raise ValidationError(str(exc)) from exc
 
     try:
         canonical_root = await resolve_canonical_repo_root(requested_root)
