@@ -312,10 +312,11 @@ class OpenCodeClient:
         provider: str | None = None,
         model_id: str | None = None,
         variant: str | None = None,
+        auto_approve: bool = False,
         directory: Path | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"text": text, "autoApprove": True}
+        body: dict[str, Any] = {"text": text, "autoApprove": bool(auto_approve)}
         if provider and model_id:
             model_obj: dict[str, str] = {"providerID": provider, "modelID": model_id}
             normalized_variant = self._normalized_variant(variant)

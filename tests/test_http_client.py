@@ -422,3 +422,21 @@ async def test_http_client_stream_events_for_handle_raises_typed_error_on_http_e
             pass
     assert exc_info.value.status_code == 503
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_send_prompt_auto_approve_defaults_false_and_is_opt_in(tmp_path: Path) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    recorded_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"data": {"id": "msg_u1", "type": "user", "time": {"created": 1000}}})
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+    await client.send_prompt("ses_1", "default prompt", directory=tmp_path)
+    await client.send_prompt("ses_1", "explicit opt-in", auto_approve=True, directory=tmp_path)
+
+    assert recorded_bodies[0]["autoApprove"] is False
+    assert recorded_bodies[1]["autoApprove"] is True
+    await client.close()

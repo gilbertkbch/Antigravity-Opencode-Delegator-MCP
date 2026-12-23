@@ -256,6 +256,7 @@ class DelegationService:
             fallback_poll_interval_s=self.DEFAULT_FALLBACK_POLL_INTERVAL_S,
             broken_sse_poll_interval_s=self.DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
             budget_policy=budget_policy,
+            auto_approve=self.config.auto_approve,
         )
         # Local import avoids a module-level service <-> swarm import cycle.
         from .swarm import WorkerManager
@@ -1238,6 +1239,7 @@ class DelegationService:
                 on_interaction=on_interaction,
                 initial_since_ts=paused.since_ts,
                 daemon_handle=paused.daemon_handle,
+                auto_approve=False,
             )
             stream.worker_elapsed_s += paused.worker_elapsed_s
             if stream.pending_interaction is not None:
@@ -1343,6 +1345,10 @@ class DelegationService:
             max_output_chars=limits.max_output_chars,
             extra_secrets=secrets,
         )
+        is_read_only = isinstance(order, ValidatedDiscoverOrder) or permissions == DISCOVER_PERMISSIONS
+        effective_auto_approve = (
+            bool(self.config.auto_approve) and not is_read_only and on_interaction is None
+        )
         stream = await self._turn_runner.run_streamed(
             session_id=active_session_id,
             prompt_text=prompt_text,
@@ -1354,6 +1360,7 @@ class DelegationService:
             on_progress=on_progress,
             on_interaction=on_interaction,
             daemon_handle=dm,
+            auto_approve=effective_auto_approve,
         )
         if stream.pending_interaction is not None:
             return self._make_turn_outcome(

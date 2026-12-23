@@ -543,3 +543,98 @@ async def test_resume_paused_turn_holds_active_ref_through_stream_and_finalize(t
     assert manager.active_turns == 0
     assert manager.paused_turns == 0
     await svc.client.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_approve_is_opt_in_and_disabled_for_elicitation_and_discover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+    prompt_bodies: list[dict[str, Any]] = []
+
+    def _wire_with_env(auto_approve_env: str | None) -> DelegationService:
+        if auto_approve_env is None:
+            monkeypatch.delenv("DELEGATION_AUTO_APPROVE", raising=False)
+        else:
+            monkeypatch.setenv("DELEGATION_AUTO_APPROVE", auto_approve_env)
+        cfg = ServerConfig.from_env(tmp_path)
+        mgr = DaemonManager(cfg)
+        mgr._port = 55555
+        mgr.credentials.set_password("pw")
+
+        async def fake_ensure(directory: Path | None = None, *, verify_health: bool = True) -> DaemonInfo:
+            return DaemonInfo("ready", 123, 55555, "127.0.0.1", str(tmp_path), 1.0, 0, "2.5.0")
+
+        mgr.ensure_running = fake_ensure  # type: ignore[method-assign]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/api/model":
+                return httpx.Response(200, json={"data": []})
+            if path == "/api/session" and request.method == "POST":
+                return httpx.Response(200, json={"data": {"id": "ses_12345678", "location": {"directory": str(tmp_path)}}})
+            if path == "/api/session/ses_12345678" and request.method == "GET":
+                return httpx.Response(200, json={"data": {"id": "ses_12345678", "location": {"directory": str(tmp_path)}}})
+            if path == "/api/session/ses_12345678/model":
+                return httpx.Response(200, json={"data": {"id": "ses_12345678"}})
+            if path == "/api/session/ses_12345678/prompt":
+                prompt_bodies.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(200, json={"data": {"id": "msg_u1", "type": "user", "time": {"created": 1000}}})
+            if path == "/api/session/ses_12345678/message":
+                return httpx.Response(200, json={"data": [{"id": "msg_a1", "type": "assistant", "time": {"created": 1001}, "content": [{"type": "text", "text": "done"}]}]})
+            return httpx.Response(200, json={"data": []})
+
+        client = OpenCodeClient(mgr, transport=httpx.MockTransport(handler))
+
+        async def sse_idle(directory: Path | None = None):  # type: ignore[no-untyped-def]
+            yield {"type": "server.connected", "data": {}}
+            yield {"type": "session.idle", "data": {"sessionID": "ses_12345678"}}
+
+        client.stream_events = sse_idle  # type: ignore[method-assign]
+        return DelegationService(cfg, mgr, client)
+
+    async def fake_elicit(_interaction: Any) -> InteractionResolution:
+        return InteractionResolution(handled=True, action="accept", decision="once")
+
+    # 1. Default config: autoApprove is False even without elicitation.
+    svc_default = _wire_with_env(None)
+    await svc_default.delegate_build(
+        objective="Check default autoApprove behavior on build.",
+        target_files=TargetFiles(modify=["app.py"]),
+        verification=VerificationSpec(command="python test_app.py"),
+        directory=str(tmp_path),
+        on_interaction=None,
+    )
+    assert prompt_bodies[-1]["autoApprove"] is False
+    await svc_default.client.close()
+
+    # 2. Opt-in DELEGATION_AUTO_APPROVE=true with elicitation active: still False.
+    svc_opt_in = _wire_with_env("true")
+    await svc_opt_in.delegate_build(
+        objective="Check elicitation overrides opt-in autoApprove.",
+        target_files=TargetFiles(modify=["app.py"]),
+        verification=VerificationSpec(command="python test_app.py"),
+        directory=str(tmp_path),
+        on_interaction=fake_elicit,
+    )
+    assert prompt_bodies[-1]["autoApprove"] is False
+
+    # 3. Opt-in DELEGATION_AUTO_APPROVE=true without elicitation on delegate_build: True.
+    await svc_opt_in.delegate_build(
+        objective="Check opt-in autoApprove without elicitation.",
+        target_files=TargetFiles(modify=["app.py"]),
+        verification=VerificationSpec(command="python test_app.py"),
+        directory=str(tmp_path),
+        on_interaction=None,
+    )
+    assert prompt_bodies[-1]["autoApprove"] is True
+
+    # 4. Opt-in DELEGATION_AUTO_APPROVE=true without elicitation on delegate_discover: still False.
+    await svc_opt_in.delegate_discover(
+        objective="Check read-only discovery never enables autoApprove.",
+        read_only=["app.py"],
+        directory=str(tmp_path),
+        on_interaction=None,
+    )
+    assert prompt_bodies[-1]["autoApprove"] is False
+    await svc_opt_in.client.close()

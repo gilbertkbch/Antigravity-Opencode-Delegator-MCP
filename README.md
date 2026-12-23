@@ -267,6 +267,7 @@ Example: `./uninstall.sh --target-repo /path/to/target-repo --remove-venv`
 | `DELEGATION_MAX_DAEMONS` | `8` | Maximum pooled `opencode serve` processes (one per canonical repo root); idle daemons are evicted when capacity is reached. |
 | `DELEGATION_DAEMON_IDLE_TTL_S` | `1800` | Idle seconds before an unreferenced pooled daemon is evicted (`0` disables TTL eviction). |
 | `DELEGATION_MAX_CONCURRENT_WORKERS` | `8` | Maximum background swarm workers running at once; excess `delegate_spawn` calls queue in `state="queued"`. |
+| `DELEGATION_AUTO_APPROVE` | `false` | Opt-in flag to send `autoApprove: true` on non-interactive `delegate_build` prompts when MCP Elicitation is unavailable. Disabled by default; always `false` when MCP Elicitation is active, during read-only `delegate_discover`, and on budget wrap-up prompts. |
 
 ---
 

@@ -180,6 +180,7 @@ class _TurnStream:
         on_interaction: InteractionCallback | None,
         initial_since_ts: int | None,
         daemon_handle: DaemonManager | None = None,
+        auto_approve: bool = False,
     ) -> None:
         self._runner = runner
         self._client = runner.client
@@ -193,6 +194,8 @@ class _TurnStream:
         self._guard = guard
         self._on_progress = on_progress
         self._on_interaction = on_interaction
+        # Never auto-approve when an interactive elicitation handler is active.
+        self._auto_approve = bool(auto_approve) and on_interaction is None
         self._initial_since_ts = initial_since_ts
 
         policy = runner.budget_policy
@@ -380,7 +383,14 @@ class _TurnStream:
         self._prompt_task = self._create_prompt_task(prompt_text, timeout_s=self._wall_clock_s)
         self._prompt_checked = False
 
-    def _create_prompt_task(self, text: str, *, timeout_s: float) -> asyncio.Task[dict[str, Any]]:
+    def _create_prompt_task(
+        self,
+        text: str,
+        *,
+        timeout_s: float,
+        auto_approve: bool | None = None,
+    ) -> asyncio.Task[dict[str, Any]]:
+        effective_auto_approve = self._auto_approve if auto_approve is None else bool(auto_approve)
         return asyncio.create_task(
             self._client.send_prompt(
                 self._session_id,
@@ -388,6 +398,7 @@ class _TurnStream:
                 provider=self._model.provider,
                 model_id=self._model.id,
                 variant=self._effective_variant,
+                auto_approve=effective_auto_approve,
                 directory=self._repo_root,
                 timeout=float(timeout_s),
             )
@@ -594,6 +605,7 @@ class _TurnStream:
                 wall_clock_s=int(self._budget_wall_clock_s),
             ),
             timeout_s=remaining_for_prompt,
+            auto_approve=False,
         )
         self._prompt_checked = False
         self._wrapup_prompt = True
@@ -729,6 +741,7 @@ class TurnRunner:
         fallback_poll_interval_s: float = DEFAULT_FALLBACK_POLL_INTERVAL_S,
         broken_sse_poll_interval_s: float = DEFAULT_BROKEN_SSE_POLL_INTERVAL_S,
         budget_policy: BudgetPolicy | None = None,
+        auto_approve: bool = False,
     ) -> None:
         self.daemon = daemon
         self.client = client
@@ -736,6 +749,7 @@ class TurnRunner:
         self.fallback_poll_interval_s = fallback_poll_interval_s
         self.broken_sse_poll_interval_s = broken_sse_poll_interval_s
         self.budget_policy = budget_policy
+        self.auto_approve = bool(auto_approve)
 
     async def run_streamed(
         self,
@@ -751,9 +765,11 @@ class TurnRunner:
         initial_since_ts: int | None = None,
         budget_wall_clock_s: float | None = None,
         daemon_handle: DaemonManager | None = None,
+        auto_approve: bool | None = None,
     ) -> StreamOutcome:
         """Connect SSE, send a prompt when provided, handle interactions, and wait with poll fallback."""
         budget_s = float(wall_clock_s if budget_wall_clock_s is None else budget_wall_clock_s)
+        effective_auto_approve = self.auto_approve if auto_approve is None else bool(auto_approve)
         return await _TurnStream(
             self,
             session_id=session_id,
@@ -767,6 +783,7 @@ class TurnRunner:
             on_interaction=on_interaction,
             initial_since_ts=initial_since_ts,
             daemon_handle=daemon_handle,
+            auto_approve=effective_auto_approve,
         ).run()
 
     async def fetch_session_records(

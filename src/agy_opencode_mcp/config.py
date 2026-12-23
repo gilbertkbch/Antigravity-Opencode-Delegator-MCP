@@ -77,6 +77,7 @@ class ServerConfig:
     max_concurrent_workers: int = 8
     verify_allow_shell: bool = False
     verify_allowed_commands: tuple[str, ...] = ()
+    auto_approve: bool = False
 
     @classmethod
     def from_env(cls, default_directory: Path | None = None) -> "ServerConfig":
@@ -123,6 +124,7 @@ class ServerConfig:
             max_concurrent_workers=max_concurrent_workers,
             verify_allow_shell=_env_bool("DELEGATION_VERIFY_ALLOW_SHELL", False),
             verify_allowed_commands=_env_csv_tuple("DELEGATION_VERIFY_ALLOWED_COMMANDS"),
+            auto_approve=_env_bool("DELEGATION_AUTO_APPROVE", False),
         )
 
     @property
