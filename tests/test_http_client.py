@@ -440,3 +440,114 @@ async def test_http_client_send_prompt_auto_approve_defaults_false_and_is_opt_in
     assert recorded_bodies[0]["autoApprove"] is False
     assert recorded_bodies[1]["autoApprove"] is True
     await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_cls", [httpx.RemoteProtocolError, httpx.ConnectError])
+async def test_http_client_send_prompt_does_not_restart_or_retry_on_disconnect(
+    tmp_path: Path,
+    exc_cls: type[httpx.HTTPError],
+) -> None:
+    mgr = _make_ready_daemon(tmp_path)
+    calls = 0
+    restarts = 0
+
+    async def tracked_restart(directory: Path | None = None) -> DaemonInfo:
+        nonlocal restarts
+        restarts += 1
+        return DaemonInfo("ready", 124, 55555, "127.0.0.1", str(tmp_path), 0.1, restarts, "2.5.0")
+
+    mgr.restart = tracked_restart  # type: ignore[method-assign]
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise exc_cls("socket dropped mid-turn", request=request)
+
+    client = OpenCodeClient(mgr, transport=httpx.MockTransport(failing_handler))
+    with pytest.raises(OpenCodeHTTPError) as exc_info:
+        await client.send_prompt("ses_1", "apply mutating edit", directory=tmp_path)
+    assert exc_info.value.status_code == 503
+    assert calls == 1
+    assert restarts == 0
+    assert mgr.active_turns == 0
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_http_client_retry_releases_original_handle_and_acquires_replacement(
+    tmp_path: Path,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    cfg = ServerConfig.from_env(tmp_path)
+    creds_old = EphemeralCredentials()
+    creds_old.set_password("pw_old")
+    dm_old = DaemonManager(cfg, creds_old)
+    dm_old._port = 55551
+
+    creds_new = EphemeralCredentials()
+    creds_new.set_password("pw_new")
+    dm_new = DaemonManager(cfg, creds_new)
+    dm_new._port = 55552
+
+    events: list[tuple[str, str, int, int]] = []
+
+    class _ReplacingPool:
+        def __init__(self) -> None:
+            self.config = cfg
+            self.current = dm_old
+            self.verify_flags: list[bool] = []
+
+        @asynccontextmanager
+        async def acquire(self, directory: Path | None = None, *, verify_health: bool = True):
+            del directory
+            self.verify_flags.append(verify_health)
+            dm = self.current
+            dm.retain()
+            events.append(("acquire", f"port:{dm._port}", dm_old.active_turns, dm_new.active_turns))
+            try:
+                yield dm
+            finally:
+                dm.release()
+                events.append(("release", f"port:{dm._port}", dm_old.active_turns, dm_new.active_turns))
+
+        async def restart(self, directory: Path | None = None) -> DaemonManager:
+            del directory
+            events.append(("restart", f"port:{self.current._port}", dm_old.active_turns, dm_new.active_turns))
+            self.current = dm_new
+            return dm_new
+
+    pool = _ReplacingPool()
+    seen_ports: list[int | None] = []
+    seen_auth: list[str] = []
+    seen_active_during_send: list[tuple[int, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_ports.append(request.url.port)
+        seen_auth.append(request.headers.get("Authorization", ""))
+        seen_active_during_send.append((dm_old.active_turns, dm_new.active_turns))
+        if len(seen_ports) == 1:
+            raise httpx.ConnectError("old daemon died", request=request)
+        return httpx.Response(200, json={"data": {"id": "ses_reconnected"}})
+
+    client = OpenCodeClient(pool, transport=httpx.MockTransport(handler))  # type: ignore[arg-type]
+    sess = await client.create_session(title="retry", directory=tmp_path)
+
+    assert sess["id"] == "ses_reconnected"
+    assert seen_ports == [55551, 55552]
+    assert seen_auth == [creds_old.auth_header(), creds_new.auth_header()]
+    # Attempt 0 holds dm_old; attempt 1 holds dm_new while dm_old is already released.
+    assert seen_active_during_send == [(1, 0), (0, 1)]
+    assert pool.verify_flags == [True, False]
+    # dm_old must be released before restart() runs, and both handles must settle at 0.
+    assert events == [
+        ("acquire", "port:55551", 1, 0),
+        ("release", "port:55551", 0, 0),
+        ("restart", "port:55551", 0, 0),
+        ("acquire", "port:55552", 0, 1),
+        ("release", "port:55552", 0, 0),
+    ]
+    assert dm_old.active_turns == 0
+    assert dm_new.active_turns == 0
+    await client.close()

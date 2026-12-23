@@ -123,10 +123,11 @@ class OpenCodeClient:
         verify_health: bool = True,
     ) -> Any:
         target_dir = self._target_dir(directory)
-        async with self._pool.acquire(target_dir, verify_health=verify_health) as dm:
-            attempts = 2 if retry_on_disconnect else 1
+        attempts = 2 if retry_on_disconnect else 1
 
-            for attempt in range(attempts):
+        for attempt in range(attempts):
+            attempt_verify = verify_health if attempt == 0 else False
+            async with self._pool.acquire(target_dir, verify_health=attempt_verify) as dm:
                 try:
                     resp = await self._send(
                         dm,
@@ -138,12 +139,16 @@ class OpenCodeClient:
                     )
                 except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
                     if attempt == 0 and retry_on_disconnect:
-                        dm = await self._pool.restart(target_dir)
-                        continue
-                    raise OpenCodeHTTPError(503, f"Connection to OpenCode daemon failed: {exc}") from exc
-                return self._decode_response(resp)
+                        # Exit `acquire` so the failed daemon reference is released cleanly
+                        # before restarting and acquiring the fresh handle on the retry attempt.
+                        pass
+                    else:
+                        raise OpenCodeHTTPError(503, f"Connection to OpenCode daemon failed: {exc}") from exc
+                else:
+                    return self._decode_response(resp)
+            await self._pool.restart(target_dir)
 
-            raise OpenCodeHTTPError(503, "Failed to reach OpenCode daemon")
+        raise OpenCodeHTTPError(503, "Failed to reach OpenCode daemon")
 
     @staticmethod
     def _unwrap_data(payload: Any) -> Any:
@@ -315,6 +320,7 @@ class OpenCodeClient:
         auto_approve: bool = False,
         directory: Path | None = None,
         timeout: float | None = None,
+        retry_on_disconnect: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"text": text, "autoApprove": bool(auto_approve)}
         if provider and model_id:
@@ -330,12 +336,15 @@ class OpenCodeClient:
             if timeout is not None
             else httpx.Timeout(None, connect=5.0)
         )
+        # Prompts initiate non-idempotent mutating turns; never restart/replay on disconnect
+        # unless a caller explicitly opts in.
         payload = await self._request(
             "POST",
             f"/api/session/{session_id}/prompt",
             directory=directory,
             json_body=body,
             timeout=req_timeout,
+            retry_on_disconnect=retry_on_disconnect,
         )
         return self._unwrap_dict(payload)
 
